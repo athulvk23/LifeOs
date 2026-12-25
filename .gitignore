@@ -26,3 +26,11 @@ certs/
 # Temporary / local project files
 tmp_new_nutrition.jsx
 *.local
+*.db
+*.db-shm
+*.db-wal
+
+# Built Android packages
+release/
+*.apk
+*.aab

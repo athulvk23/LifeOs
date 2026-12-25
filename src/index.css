@@ -4,8 +4,64 @@
 
 html, body, #root {
   height: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
 }
 
 body {
   margin: 0;
+}
+
+@keyframes onboardingIcon {
+  from { opacity: 0; transform: translateY(8px) scale(.94); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
+}
+
+button, input, select, textarea {
+  max-width: 100%;
+}
+
+.mobile-nav {
+  scrollbar-width: none;
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+  padding-left: max(0.25rem, env(safe-area-inset-left));
+  padding-right: max(0.25rem, env(safe-area-inset-right));
+}
+
+.mobile-nav::-webkit-scrollbar {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .mobile-nav button {
+    min-width: 3.75rem;
+    min-height: 2.75rem;
+  }
+
+  .mobile-main {
+    padding-left: 0.75rem;
+    padding-right: 0.75rem;
+    padding-bottom: calc(6rem + env(safe-area-inset-bottom));
+  }
+
+  .mobile-main .p-4 { padding: 0.75rem !important; }
+  .mobile-main .p-5 { padding: 0.875rem !important; }
+  .mobile-main .p-6 { padding: 1rem !important; }
+  .mobile-main [style*="padding: 18px"] { padding: 0.875rem !important; }
+  .mobile-main .gap-4 { gap: 0.75rem !important; }
+  .mobile-main .gap-5 { gap: 0.875rem !important; }
+  .mobile-main .space-y-5 > :not([hidden]) ~ :not([hidden]) { margin-top: 0.875rem !important; }
+  .mobile-main .space-y-4 > :not([hidden]) ~ :not([hidden]) { margin-top: 0.75rem !important; }
+  .mobile-main .mb-4 { margin-bottom: 0.75rem !important; }
+  .mobile-main .mt-4 { margin-top: 0.75rem !important; }
+  .mobile-main .rounded-2xl { border-radius: 1rem; }
+
+  .mobile-main table { display: block; overflow-x: auto; white-space: nowrap; }
+  .mobile-main input, .mobile-main select, .mobile-main textarea { min-height: 2.75rem; }
+  .mobile-main .font-mono, .mobile-main [style*="JetBrains Mono"] { overflow-wrap: anywhere; word-break: break-word; }
+  .mobile-main .finance-module [class*="grid-cols-3"] { grid-template-columns: minmax(0, 1fr); }
 }

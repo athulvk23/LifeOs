@@ -1,6 +1,35 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
+import { usePersisted } from "./shared/hooks/usePersisted";
+import { DEFAULT_DASHBOARD_LAYOUT, DEFAULT_DASHBOARD_ORDER, WIDGET_DEFS, reconcileWidgetOrder } from "./shared/config/dashboard";
+import { APP_STORAGE_VERSION } from "./shared/config/storage";
+import { T, GRAD, gradId, glow, Panel, Eyebrow, IconBtn, PrimaryBtn, Input, Select, Modal, Ring } from "./shared/ui/primitives";
+import { ModuleSettingsMenu } from "./shared/ui/ModuleSettingsMenu";
+import { QuickAddModal } from "./shared/ui/QuickAddModal";
+import { LifeOSOnboarding, onboardingStorageKey } from "./shared/ui/LifeOSOnboarding";
+import { getWaterForDate, getDashboardOverview, getAvailableLifeScore, getNutritionStats, getHabitStats, getTaskStats, getWeeklyReview } from "./features/dashboard/selectors";
+import { normalizeNutritionEntry, normalizeTask, normalizeHabit, normalizeLearningItem, normalizeTransaction } from "./shared/models/lifeosData";
+import { DashboardWidgetManager } from "./features/dashboard/DashboardWidgetManager";
+import { useDashboardLayout } from "./features/dashboard/useDashboardLayout";
+import { computeDashboardInsights } from "./features/dashboard/analytics";
+import { DASHBOARD_PRESETS, applyDashboardPreset } from "./features/dashboard/dashboardPresets";
+import { HabitsModule } from "./features/habits/HabitsModule";
+import { TasksModule } from "./features/tasks/TasksModule";
+import { GoalsModule } from "./features/goals/GoalsModule";
+import { FinanceModule } from "./features/finance/FinanceModule";
+import { EarnModule } from "./features/earning/EarnModule";
+import { UnifiedNutritionModule } from "./features/nutrition/NutritionModule";
+import { JournalModule } from "./features/journal/JournalModule";
+import { LearningModule } from "./features/learning/LearningModule";
+import { RelationshipsModule } from "./features/relationships/RelationshipsModule";
+import { MemoriesModule } from "./features/memories/MemoriesModule";
+import { SettingsModule } from "./features/settings/SettingsModule";
+import { AuthScreen } from "./auth/AuthScreen";
+import { authApi } from "./auth/authApi";
+import { dataApi, flushDataSyncQueue, clearDataSyncQueue } from "./auth/dataApi";
+import { apiUrl, sessionHeaders } from "./auth/apiBase";
+import { App as CapacitorApp } from "@capacitor/app";
 import {
-  LayoutGrid, Flame, Target, Wallet, Dumbbell, Plus, X, Check,
+  LayoutGrid, Flame, Target, Wallet, BriefcaseBusiness, Dumbbell, Plus, X, Check,
   TrendingUp, TrendingDown, Trash2, ChevronLeft, ChevronRight,
   Circle, CheckCircle2, Settings2, Sparkles, ListTodo, BookOpen,
   Download, Upload, Smile, Search, CornerDownLeft, Zap, Egg, Footprints, Moon,
@@ -8,53 +37,12 @@ import {
   Archive, ArchiveRestore, Bell, GripVertical, Cloud, CloudRain, CloudSnow,
   Award, Lock, Repeat, MapPin, BellRing, BellOff,
   Filter, Timer, Play, Pause, RotateCcw, Link2, Tag, AlignLeft, ListChecks, Paperclip, SlidersHorizontal, Hourglass, Star, Trophy, Ruler, Heart, Lightbulb, Percent,
-  PlayCircle, GraduationCap, Cake, Gift, Phone, Users, Luggage, Camera, Video, Plane, Send
+  PlayCircle, GraduationCap, Cake, Gift, Phone, Users, Bike, Car, Camera, Video, Plane, Send, Navigation, Route, MoreHorizontal
 } from "lucide-react";
 import {
   LineChart, Line, AreaChart, Area, BarChart, Bar, PieChart, Pie, Cell,
   XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, ReferenceLine
 } from "recharts";
-
-/* ============================================================
-   LifeOS — Design tokens ("instrument panel" system)
-   bg:      #0E1217   deep charcoal-navy hull
-   surface: #171D25   panel surface
-   surface2:#1E2530   raised panel
-   line:    #2A323F   hairline dividers
-   text:    #ECEFF3   primary readout
-   muted:   #8A94A6   secondary readout
-   brass:   #E8A33D   primary instrument accent (habits/energy)
-   teal:    #4FD1C5   growth accent (finance/goals)
-   coral:   #FF7A6B   alert / fitness accent
-   violet:  #9B8CFF   goals secondary accent
-   ============================================================ */
-
-const T = {
-  bg: "#0E1217",
-  surface: "#171D25",
-  surface2: "#1E2530",
-  line: "#2A323F",
-  text: "#ECEFF3",
-  muted: "#8A94A6",
-  brass: "#E8A33D",
-  teal: "#4FD1C5",
-  coral: "#FF7A6B",
-  violet: "#9B8CFF",
-  sky: "#5B8DEF",
-  gold: "#F2B84B",
-};
-
-// Two-stop gradients per accent, for rings/glows/progress fills (Apple Health / WHOOP style)
-const GRAD = {
-  [T.brass]: ["#FFCF7A", "#E8843D"],
-  [T.teal]: ["#8FF5E8", "#33B8AA"],
-  [T.coral]: ["#FFA394", "#F0533E"],
-  [T.violet]: ["#C3B6FF", "#7A65F2"],
-  [T.sky]: ["#9DBBFF", "#3E6FE0"],
-  [T.gold]: ["#FFDD94", "#E09A1F"],
-};
-const gradId = (color) => "grad-" + color.replace("#", "");
-const glow = (color, strength = 0.35) => `0 0 24px ${color}${Math.round(strength * 255).toString(16).padStart(2, "0")}`;
 
 const FONT_IMPORT = `
 @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
@@ -77,40 +65,37 @@ function daysAgoArr(n) {
   return arr;
 }
 
-/* ---------------- storage hook ----------------
-   Runs on plain localStorage so this works in any browser — no
-   Claude-artifact-only APIs. Swap this hook out for a real backend
-   (or IndexedDB) later without touching any component below it. */
-function usePersisted(key, initial) {
-  const [value, setValue] = useState(() => {
-    try {
-      const savedVersion = window.localStorage.getItem("lifeos:stateVersion");
-      if (savedVersion !== APP_STORAGE_VERSION) {
-        for (const storageKey of Object.keys(window.localStorage)) {
-          if (storageKey.startsWith("lifeos:")) {
-            window.localStorage.removeItem(storageKey);
-          }
-        }
-        window.localStorage.setItem("lifeos:stateVersion", APP_STORAGE_VERSION);
-        return initial;
-      }
-      const raw = window.localStorage.getItem(key);
-      return raw ? JSON.parse(raw) : initial;
-    } catch (e) {
-      return initial;
-    }
-  });
-  const [loaded] = useState(true);
-
+/* ================= TOAST NOTIFICATIONS ================= */
+function Toast({ message, type = "info", action, onClose }) {
+  const bgColor = type === "success" ? T.teal : type === "error" ? T.coral : T.sky;
+  const bgLight = type === "success" ? `${T.teal}20` : type === "error" ? `${T.coral}20` : `${T.sky}20`;
+  
   useEffect(() => {
-    try {
-      window.localStorage.setItem(key, JSON.stringify(value));
-    } catch (e) {
-      /* storage full or unavailable — fail silently, same as before */
-    }
-  }, [key, value]);
+    const timer = setTimeout(onClose, 3000);
+    return () => clearTimeout(timer);
+  }, [onClose]);
+  
+  return (
+    <div className="fixed bottom-6 right-6 max-w-[calc(100vw-2rem)] rounded-lg px-4 py-3 text-sm font-500" style={{
+      background: bgLight,
+      color: bgColor,
+      border: `1px solid ${bgColor}`,
+      animation: "slideIn 0.3s ease-out",
+      zIndex: 9999,
+    }}>
+      <div className="flex items-center gap-3"><span>{message}</span>{action && <button type="button" onClick={action.onClick} className="font-semibold underline" style={{ color: bgColor }}>{action.label}</button>}</div>
+    </div>
+  );
+}
 
-  return [value, setValue, loaded];
+function ToastContainer({ toasts, removeToast }) {
+  return (
+    <div>
+      {toasts.map(t => (
+        <Toast key={t.id} message={t.message} type={t.type} action={t.action} onClose={() => removeToast(t.id)} />
+      ))}
+    </div>
+  );
 }
 
 /* ================= AI ASSISTANT module ================= */
@@ -249,7 +234,7 @@ function executeAssistantTool(name, input, actions) {
   switch (name) {
     case "add_task": {
       const quadrant = input.priority ? QUICK_PRIORITY_TO_QUADRANT[input.priority] || "not_urgent-important" : "not_urgent-important";
-      actions.setTasks([{ id: uid(), text: input.text, quadrant, done: false, dueDate: input.dueDate || "", recurrence: "none", tags: [], subtasks: [], notes: "", links: [] }, ...actions.tasks]);
+      actions.setTasks([normalizeTask({ id: uid(), text: input.text, quadrant, done: false, dueDate: input.dueDate || "", recurrence: "none", tags: [], subtasks: [], notes: "", links: [], goalId: "" }), ...actions.tasks]);
       return `Added task: "${input.text}"${input.dueDate ? ` due ${input.dueDate}` : ""}.`;
     }
     case "complete_habit": {
@@ -261,11 +246,11 @@ function executeAssistantTool(name, input, actions) {
       return `Marked "${match.name}" as done for today.`;
     }
     case "log_transaction": {
-      actions.setTx([{ id: uid(), date: todayStr(), type: input.type, category: input.category, amount: input.amount, note: input.note || "" }, ...actions.tx]);
+      actions.setTx([normalizeTransaction({ id: uid(), date: todayStr(), type: input.type, category: input.category, amount: input.amount, note: input.note || "", goalId: "" }), ...actions.tx]);
       return `Logged ${input.type} of ₹${input.amount} (${input.category}).`;
     }
     case "log_meal": {
-      actions.setCalorieLog([{ id: uid(), date: todayStr(), name: input.name, mealType: mealTypeFor(new Date().getHours()), time: nowTimeStr(), calories: input.calories, protein: input.protein || 0, carbs: input.carbs || 0, fats: input.fats || 0 }, ...actions.calorieLog]);
+      actions.setCalorieLog([normalizeNutritionEntry({ id: uid(), date: todayStr(), name: input.name, mealType: mealTypeFor(new Date().getHours()), time: nowTimeStr(), calories: input.calories, protein: input.protein || 0, carbs: input.carbs || 0, fats: input.fats || 0, goalId: "" }), ...actions.calorieLog]);
       return `Logged meal: ${input.name} (${input.calories} kcal).`;
     }
     case "add_journal_entry": {
@@ -295,12 +280,11 @@ Rules:
 - If a request is ambiguous (e.g. which habit they mean), make your best guess from the CONTEXT rather than asking a clarifying question, unless it's genuinely unclear.`;
 
 async function callAssistantAPI(messages, systemPrompt) {
-  const res = await fetch("/api/assistant", {
+  const res = await fetch(apiUrl("/api/assistant"), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    headers: { "Content-Type": "application/json", ...sessionHeaders() },
     body: JSON.stringify({
-      model: "gemini-2.5-flash",
-      max_tokens: 1000,
       system: systemPrompt,
       messages,
       tools: ASSISTANT_TOOLS,
@@ -403,7 +387,7 @@ function AssistantChatBody({ messages, loading, onSend, height }) {
         {messages.map((m, i) => <AssistantMessageBubble key={i} msg={m} />)}
         {loading && <TypingIndicator />}
       </div>
-      <div className="flex items-center gap-2 p-3" style={{ borderTop: `1px solid ${T.line}` }}>
+        <div className="flex items-center gap-2 p-3" style={{ borderTop: `1px solid ${T.line}` }}>
         <Input
           value={input} onChange={e => setInput(e.target.value)}
           placeholder="Message LifeOS Assistant…"
@@ -471,14 +455,6 @@ function AssistantTabPage({ messages, loading, onSend }) {
 }
 
 /* ---------------- seed data ---------------- */
-const HABIT_CATEGORIES = [
-  { id: "health", label: "Health", color: T.coral },
-  { id: "mind", label: "Mind", color: T.violet },
-  { id: "productivity", label: "Productivity", color: T.brass },
-  { id: "social", label: "Social", color: T.sky },
-  { id: "other", label: "Other", color: T.muted },
-];
-
 const SEED_HABITS = [
   { id: uid(), name: "Morning workout", icon: "💪", color: T.coral, category: "health", impactWeight: 4, reminderTime: "", archived: false, completions: {} },
   { id: uid(), name: "Read 20 minutes", icon: "📖", color: T.brass, category: "mind", impactWeight: 3, reminderTime: "", archived: false, completions: {} },
@@ -543,19 +519,29 @@ const SEED_VITALS = {
   steps: 8500, stepsGoal: 10000,
   sleepHours: 7.75, sleepGoal: 8,
   dailyBudget: 1500,
+  theme: "dark",  // dark, light, auto
+  unitSystem: "metric",  // metric, imperial
+  calorieUnit: "kcal",  // kcal, kJ
+  waterUnit: "ml",  // ml, liters, cups
+  weightUnit: "kg",  // kg, lbs
 };
 
 const EMPTY_VITALS = {
-  caloriesGoal: 0,
-  proteinGoal: 0,
-  fatsGoal: 0,
-  carbsGoal: 0,
-  waterGoal: 0,
+  caloriesGoal: 2200,
+  proteinGoal: 150,
+  fatsGoal: 70,
+  carbsGoal: 250,
+  waterGoal: 2500,
   steps: 0,
-  stepsGoal: 0,
+  stepsGoal: 10000,
   sleepHours: 0,
-  sleepGoal: 0,
+  sleepGoal: 8,
   dailyBudget: 0,
+  theme: "dark",
+  unitSystem: "metric",
+  calorieUnit: "kcal",
+  waterUnit: "ml",
+  weightUnit: "kg",
 };
 
 // Water is logged as one running ml total per date — { "2026-08-01": 1500, ... } —
@@ -570,7 +556,48 @@ const MEAL_TYPES = [
   { id: "dinner", label: "Dinner", icon: Moon, color: T.violet },
   { id: "snack", label: "Snacks", icon: Cookie, color: T.coral },
 ];
-const mealTypeFor = (hour) => (hour < 11 ? "breakfast" : hour < 15 ? "lunch" : hour < 20 ? "dinner" : "snack");
+function MealTimingBreakdown({ calorieLog, today }) {
+  const mealTypes = ["breakfast", "lunch", "dinner", "snack"];
+  const mealLabels = { breakfast: "🌅 Breakfast", lunch: "🍽️ Lunch", dinner: "🌙 Dinner", snack: "🍿 Snacks" };
+  const mealColors = { breakfast: T.sky, lunch: T.teal, dinner: T.coral, snack: T.brass };
+  
+  const mealData = useMemo(() => {
+    const todayMeals = (calorieLog || []).filter(c => c.date === today);
+    const breakdown = {};
+    mealTypes.forEach(mt => { breakdown[mt] = 0; });
+    todayMeals.forEach(m => {
+      const mt = m.mealType || "snack";
+      if (breakdown.hasOwnProperty(mt)) breakdown[mt] += m.calories || 0;
+    });
+    return breakdown;
+  }, [calorieLog, today]);
+  
+  const total = Object.values(mealData).reduce((s, v) => s + v, 0);
+  
+  return (
+    <Panel style={{ padding: 16 }}>
+      <Eyebrow>Today's Meals</Eyebrow>
+      <div className="space-y-2 mt-3">
+        {mealTypes.map(mt => {
+          const cal = Math.round(mealData[mt]);
+          const pct = total > 0 ? Math.round((cal / total) * 100) : 0;
+          return (
+            <div key={mt}>
+              <div className="flex items-center justify-between text-sm mb-1">
+                <span style={{ color: T.text }}>{mealLabels[mt]}</span>
+                <span style={{ color: mealColors[mt], fontFamily: "JetBrains Mono", fontWeight: 600 }}>{cal} kcal</span>
+              </div>
+              <div style={{ height: 8, background: T.line, borderRadius: 4, overflow: "hidden" }}>
+                <div style={{ height: "100%", width: `${pct}%`, background: mealColors[mt], transition: "width 0.3s" }} />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </Panel>
+  );
+}
+
 const nowTimeStr = () => { const d = new Date(); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
 
 const SEED_PROFILE = { name: "" };
@@ -583,630 +610,63 @@ const EMPTY_TASKS = [];
 const EMPTY_JOURNAL = [];
 const EMPTY_SCHEDULE = [];
 const EMPTY_WATERLOG = {};
+const EMPTY_WATER_INTAKE = [];
 const EMPTY_PROFILE = { name: "" };
-const EMPTY_INTEGRATIONS = { strava: { connected: false }, hevy: { connected: false }, samsungHealth: { connected: false } };
+const EMPTY_INTEGRATIONS = { strava: { connected: false }, samsungHealth: { connected: false } };
+
+const EMPTY_CALENDAR_EVENTS = [];
 const EMPTY_CALORIELOG = [];
-const APP_STORAGE_VERSION = "blank-v1";
+const EMPTY_MACRO_LOG = [];
 
-/* ================= Shared UI atoms ================= */
+// Enhanced Finance: Budgets and Savings Goals
+const EMPTY_BUDGETS = [];
+const EMPTY_SAVINGS_GOALS = [];
+// Transaction categories - used for BOTH transactions AND budgets to ensure proper matching
+const TRANSACTION_CATEGORIES = ["Groceries", "Rent", "Transport", "Dining", "Salary", "Investing", "Entertainment", "Health", "Other"];
 
-function Panel({ children, style, className = "", hover = false, ...props }) {
-  return (
-    <div
-      className={`rounded-2xl ${className}`}
-      style={{
-        background: "linear-gradient(180deg, rgba(255,255,255,0.035), rgba(255,255,255,0) 40%), " + T.surface,
-        border: `1px solid ${T.line}`,
-        borderTop: "1px solid rgba(255,255,255,0.08)",
-        boxShadow: "0 1px 0 rgba(255,255,255,0.02) inset, 0 8px 24px -12px rgba(0,0,0,0.5)",
-        backdropFilter: "blur(20px)",
-        transition: "transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease",
-        ...style,
-      }}
-      onMouseEnter={hover ? (e) => { e.currentTarget.style.transform = "translateY(-2px)"; e.currentTarget.style.borderColor = T.muted + "55"; } : undefined}
-      onMouseLeave={hover ? (e) => { e.currentTarget.style.transform = "translateY(0)"; e.currentTarget.style.borderColor = T.line; } : undefined}
-      {...props}
-    >
-      {children}
-    </div>
-  );
-}
+// Preset foods for quick logging
+const PRESET_FOODS = [
+  { name: "🍗 Chicken Breast", calories: 165, protein: 31, carbs: 0, fats: 3.6 },
+  { name: "🍚 Rice (1 cup)", calories: 205, protein: 4, carbs: 45, fats: 0.3 },
+  { name: "🥚 Egg (1)", calories: 155, protein: 13, carbs: 1.1, fats: 11 },
+  { name: "🥤 Protein Shake", calories: 200, protein: 25, carbs: 10, fats: 3 },
+  { name: "🍲 Greek Yogurt", calories: 150, protein: 20, carbs: 9, fats: 5 },
+  { name: "🍌 Banana", calories: 105, protein: 1.3, carbs: 27, fats: 0.3 },
+  { name: "🥕 Broccoli (1 cup)", calories: 55, protein: 3.7, carbs: 11, fats: 0.6 },
+  { name: "🍞 Bread (1 slice)", calories: 80, protein: 4, carbs: 14, fats: 1 },
+];
 
-function Eyebrow({ children, color = T.muted }) {
-  return (
-    <div
-      className="text-xs tracking-widest uppercase font-semibold mb-1"
-      style={{ color, fontFamily: "Inter, sans-serif", letterSpacing: "0.12em" }}
-    >
-      {children}
-    </div>
-  );
-}
+// Enhanced Learning: More resource types and categories
+const EMPTY_LEARNING_ITEMS = [];
+const LEARNING_CATEGORIES = [
+  { id: "programming", emoji: "💻", label: "Programming" },
+  { id: "finance", emoji: "💰", label: "Finance" },
+  { id: "business", emoji: "📈", label: "Business" },
+  { id: "selfimprovement", emoji: "🧠", label: "Self Improvement" },
+  { id: "fitness", emoji: "🏋️", label: "Fitness" },
+  { id: "engineering", emoji: "🎓", label: "Engineering" },
+  { id: "science", emoji: "🔬", label: "Science" },
+  { id: "languages", emoji: "🌍", label: "Languages" },
+];
 
-function IconBtn({ onClick, children, title, danger }) {
-  return (
-    <button
-      title={title}
-      aria-label={title}
-      onClick={onClick}
-      className="p-1.5 rounded-lg transition-colors"
-      style={{ color: danger ? T.coral : T.muted }}
-      onMouseEnter={(e) => (e.currentTarget.style.background = T.surface2)}
-      onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
-    >
-      {children}
-    </button>
-  );
-}
-
-function PrimaryBtn({ onClick, children, color = T.brass, style, type = "button" }) {
-  const [g1, g2] = GRAD[color] || [color, color];
-  return (
-    <button
-      type={type}
-      onClick={onClick}
-      className="px-4 py-2 rounded-xl font-semibold text-sm flex items-center gap-2 transition-all active:scale-95"
-      style={{
-        background: `linear-gradient(135deg, ${g1}, ${g2})`,
-        color: "#14161C",
-        fontFamily: "Inter, sans-serif",
-        boxShadow: glow(g2, 0.3),
-        border: "none",
-        ...style,
-      }}
-      onMouseEnter={(e) => (e.currentTarget.style.filter = "brightness(1.08)")}
-      onMouseLeave={(e) => (e.currentTarget.style.filter = "brightness(1)")}
-    >
-      {children}
-    </button>
-  );
-}
-
-function Input(props) {
-  return (
-    <input
-      {...props}
-      className={"w-full px-3 py-2 rounded-lg text-sm outline-none transition-shadow " + (props.className || "")}
-      style={{
-        background: T.surface2,
-        border: `1px solid ${T.line}`,
-        color: T.text,
-        fontFamily: "Inter, sans-serif",
-        ...props.style,
-      }}
-      onFocus={(e) => { e.currentTarget.style.boxShadow = `0 0 0 3px ${T.sky}33`; e.currentTarget.style.borderColor = T.sky; props.onFocus?.(e); }}
-      onBlur={(e) => { e.currentTarget.style.boxShadow = "none"; e.currentTarget.style.borderColor = T.line; props.onBlur?.(e); }}
-    />
-  );
-}
-
-function Select(props) {
-  return (
-    <select
-      {...props}
-      className="w-full px-3 py-2 rounded-lg text-sm outline-none transition-shadow"
-      style={{ background: T.surface2, border: `1px solid ${T.line}`, color: T.text, fontFamily: "Inter, sans-serif" }}
-      onFocus={(e) => { e.currentTarget.style.boxShadow = `0 0 0 3px ${T.sky}33`; e.currentTarget.style.borderColor = T.sky; }}
-      onBlur={(e) => { e.currentTarget.style.boxShadow = "none"; e.currentTarget.style.borderColor = T.line; }}
-    >
-      {props.children}
-    </select>
-  );
-}
-
-function Modal({ title, onClose, children }) {
-  useEffect(() => {
-    const onKey = (e) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: "rgba(6,8,11,0.72)", backdropFilter: "blur(6px)" }}
-      onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-label={title}
-    >
-      <div onClick={(e) => e.stopPropagation()} className="w-full max-w-md">
-        <Panel style={{ background: T.surface2 }}>
-          <div className="flex items-center justify-between px-5 py-4" style={{ borderBottom: `1px solid ${T.line}` }}>
-            <div className="font-semibold" style={{ fontFamily: "Fraunces, serif", fontSize: 18, color: T.text }}>{title}</div>
-            <IconBtn title="Close" onClick={onClose}><X size={18} /></IconBtn>
-          </div>
-          <div className="p-5">{children}</div>
-        </Panel>
-      </div>
-    </div>
-  );
-}
-
-/* ================= Vitals ring cluster (signature element) ================= */
-
-function Ring({ pct, color, size = 140, stroke = 12, label, value }) {
-  const r = (size - stroke) / 2;
-  const c = 2 * Math.PI * r;
-  const offset = c - Math.min(Math.max(pct, 0), 1) * c;
-  const [g1, g2] = GRAD[color] || [color, color];
-  const gid = gradId(color);
-  return (
-    <div className="flex flex-col items-center gap-2.5">
-      <div style={{ position: "relative", width: size, height: size }}>
-        <svg width={size} height={size} style={{ transform: "rotate(-90deg)", position: "absolute", inset: 0 }}>
-          <defs>
-            <linearGradient id={gid} x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor={g1} />
-              <stop offset="100%" stopColor={g2} />
-            </linearGradient>
-          </defs>
-          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={T.line} strokeWidth={stroke} />
-          <circle
-            cx={size / 2} cy={size / 2} r={r} fill="none" stroke={`url(#${gid})`} strokeWidth={stroke}
-            strokeDasharray={c} strokeDashoffset={offset} strokeLinecap="round"
-            style={{ transition: "stroke-dashoffset 0.7s cubic-bezier(.4,0,.2,1)", filter: `drop-shadow(0 0 6px ${g2}88)` }}
-          />
-        </svg>
-        <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
-          <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: size < 100 ? 18 : 22, fontWeight: 600, color: T.text }}>{value}</div>
-        </div>
-      </div>
-      <div className="text-xs uppercase tracking-widest font-semibold" style={{ color: T.muted, letterSpacing: "0.1em" }}>
-        {label}
-      </div>
-    </div>
-  );
-}
+// Digital Memories System
+const EMPTY_MEMORIES = [];
+const MEMORY_CATEGORIES = [
+  { id: "travel", emoji: "✈️", label: "Travel" },
+  { id: "events", emoji: "🎉", label: "Events" },
+  { id: "relationships", emoji: "❤️", label: "Relationships" },
+  { id: "family", emoji: "👨‍👩‍👦", label: "Family" },
+  { id: "education", emoji: "🎓", label: "Education" },
+  { id: "achievements", emoji: "🏆", label: "Achievements" },
+  { id: "everyday", emoji: "🌅", label: "Everyday Moments" },
+  { id: "birthday", emoji: "🎂", label: "Birthdays" },
+];
 
 /* ================= HABITS module ================= */
+// EXTRACTED TO: src/features/habits/HabitsModule.jsx
+// Export: HabitsModule, HABIT_CATEGORIES
 
-function HabitsModule({ habits, setHabits }) {
-  const [showAdd, setShowAdd] = useState(false);
-  const [name, setName] = useState("");
-  const [icon, setIcon] = useState("✨");
-  const [category, setCategory] = useState("health");
-  const [impactWeight, setImpactWeight] = useState(3);
-  const [reminderTime, setReminderTime] = useState("");
 
-  const [filter, setFilter] = useState("all");
-  const [detailId, setDetailId] = useState(null);
-  const [editId, setEditId] = useState(null);
-  const [dragId, setDragId] = useState(null);
-  const [celebrateId, setCelebrateId] = useState(null);
-
-  const week = daysAgoArr(7);
-  const today = todayStr();
-  const palette = [T.brass, T.teal, T.coral, T.violet, T.sky, T.gold];
-
-  const active = habits.filter(h => !h.archived);
-  const archived = habits.filter(h => h.archived);
-
-  const visible = useMemo(() => {
-    let list = filter === "archived" ? archived : active;
-    if (filter !== "all" && filter !== "archived") {
-      if (filter === "due") list = list.filter(h => !h.completions[today]);
-      else list = list.filter(h => (h.category || "other") === filter);
-    }
-    return list;
-  }, [active, archived, filter, today]);
-
-  useEffect(() => {
-    if (typeof Notification === "undefined") return;
-    if (Notification.permission === "default") Notification.requestPermission();
-  }, []);
-
-  useEffect(() => {
-    if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
-    const timers = [];
-    active.forEach(h => {
-      if (!h.reminderTime || h.completions[today]) return;
-      const [hh, mm] = h.reminderTime.split(":").map(Number);
-      const target = new Date();
-      target.setHours(hh, mm, 0, 0);
-      const delay = target - new Date();
-      if (delay > 0) {
-        timers.push(setTimeout(() => {
-          new Notification("Habit reminder", { body: `Time for: ${h.name}` });
-        }, delay));
-      }
-    });
-    return () => timers.forEach(clearTimeout);
-  }, [active, today]);
-
-  const addHabit = () => {
-    if (!name.trim()) return;
-    setHabits([...habits, {
-      id: uid(), name: name.trim(), icon, color: palette[active.length % palette.length],
-      category, impactWeight, reminderTime, archived: false, completions: {},
-    }]);
-    setName(""); setIcon("✨"); setCategory("health"); setImpactWeight(3); setReminderTime(""); setShowAdd(false);
-  };
-
-  const toggle = (id, date) => {
-    setHabits(habits.map(h => {
-      if (h.id !== id) return h;
-      const c = { ...h.completions };
-      const wasDone = !!c[date];
-      if (wasDone) delete c[date]; else c[date] = true;
-      if (!wasDone && date === today) {
-        setCelebrateId(id);
-        setTimeout(() => setCelebrateId(cur => cur === id ? null : cur), 600);
-      }
-      return { ...h, completions: c };
-    }));
-  };
-
-  const streak = (h) => {
-    let s = 0;
-    let d = new Date();
-    while (true) {
-      const ds = d.toISOString().slice(0, 10);
-      if (h.completions[ds]) { s++; d.setDate(d.getDate() - 1); } else break;
-    }
-    return s;
-  };
-
-  const completionPct = (h) => {
-    const days = daysAgoArr(30);
-    const done = days.filter(d => h.completions[d]).length;
-    return Math.round((done / days.length) * 100);
-  };
-
-  const removeHabit = (id) => { setHabits(habits.filter(h => h.id !== id)); if (detailId === id) setDetailId(null); };
-  const toggleArchive = (id) => setHabits(habits.map(h => h.id === id ? { ...h, archived: !h.archived } : h));
-  const updateHabit = (id, updates) => setHabits(habits.map(h => h.id === id ? { ...h, ...updates } : h));
-
-  const onDragStart = (id) => setDragId(id);
-  const onDropOn = (targetId) => {
-    if (!dragId || dragId === targetId) return;
-    const list = [...habits];
-    const fromIdx = list.findIndex(h => h.id === dragId);
-    const toIdx = list.findIndex(h => h.id === targetId);
-    if (fromIdx === -1 || toIdx === -1) return;
-    const [moved] = list.splice(fromIdx, 1);
-    list.splice(toIdx, 0, moved);
-    setHabits(list);
-    setDragId(null);
-  };
-
-  const todayDoneCount = active.filter(h => h.completions[today]).length;
-  const todayPct = active.length ? Math.round((todayDoneCount / active.length) * 100) : 0;
-
-  const perfectStreak = (() => {
-    if (active.length === 0) return 0;
-    let s = 0; let d = new Date();
-    while (true) {
-      const ds = d.toISOString().slice(0, 10);
-      const allDone = active.every(h => h.completions[ds]);
-      if (allDone) { s++; d.setDate(d.getDate() - 1); } else break;
-    }
-    return s;
-  })();
-
-  const impactScore = active.length
-    ? Math.round(
-        active.reduce((sum, h) => sum + (h.completions[today] ? (h.impactWeight || 3) : 0), 0) /
-        active.reduce((sum, h) => sum + (h.impactWeight || 3), 0) * 100
-      )
-    : 0;
-
-  const detailHabit = habits.find(h => h.id === detailId);
-  const editHabit = habits.find(h => h.id === editId);
-
-  return (
-    <div className="space-y-4">
-      <style>{`
-        @keyframes habitPop { 0% { transform: scale(1); } 40% { transform: scale(1.35); } 100% { transform: scale(1); } }
-        .habit-pop { animation: habitPop 0.45s cubic-bezier(.34,1.56,.64,1); }
-      `}</style>
-
-      <div className="flex items-center justify-between flex-wrap gap-3">
-        <div>
-          <Eyebrow color={T.brass}>Daily Discipline</Eyebrow>
-          <h2 style={{ fontFamily: "Fraunces, serif", fontSize: 26, color: T.text }}>Habits</h2>
-        </div>
-        <PrimaryBtn onClick={() => setShowAdd(true)}><Plus size={16} /> New habit</PrimaryBtn>
-      </div>
-
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow>Today</Eyebrow>
-          <div className="flex items-center gap-3">
-            <Ring pct={todayPct / 100} color={T.brass} size={56} stroke={6} label="" value="" />
-            <div>
-              <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 20, color: T.text }}>{todayPct}%</div>
-              <div style={{ color: T.muted, fontSize: 11.5 }}>{todayDoneCount}/{active.length} done</div>
-            </div>
-          </div>
-        </Panel>
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow>Perfect streak</Eyebrow>
-          <div className="flex items-center gap-1.5" style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 24, color: T.brass }}>
-            <Flame size={20} /> {perfectStreak}
-          </div>
-          <div style={{ color: T.muted, fontSize: 11.5 }}>days all habits done</div>
-        </Panel>
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow>Active habits</Eyebrow>
-          <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 24, color: T.text }}>{active.length}</div>
-          <div style={{ color: T.muted, fontSize: 11.5 }}>{archived.length} archived</div>
-        </Panel>
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow color={T.violet}>Impact score</Eyebrow>
-          <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 24, color: T.violet }}>{impactScore}</div>
-          <div style={{ color: T.muted, fontSize: 11.5 }}>weighted by importance</div>
-        </Panel>
-      </div>
-
-      <div className="flex flex-wrap gap-2">
-        {[{ id: "all", label: "All" }, { id: "due", label: "Due today" }, ...HABIT_CATEGORIES, { id: "archived", label: "Archived" }].map(f => {
-          const isActive = filter === f.id;
-          const color = f.color || T.muted;
-          return (
-            <button key={f.id} onClick={() => setFilter(f.id)}
-              className="px-3 py-1.5 rounded-full text-xs font-semibold"
-              style={{ background: isActive ? color + "22" : T.surface2, color: isActive ? color : T.muted, border: `1px solid ${isActive ? color : T.line}` }}>
-              {f.label}
-            </button>
-          );
-        })}
-      </div>
-
-      <Panel style={{ padding: 0, overflowX: "auto" }}>
-        <table className="w-full text-sm" style={{ borderCollapse: "collapse" }}>
-          <thead>
-            <tr style={{ borderBottom: `1px solid ${T.line}` }}>
-              <th className="text-left py-3 px-4" style={{ color: T.muted, fontWeight: 500 }}>Habit</th>
-              {week.map(d => {
-                const isToday = d === today;
-                return (
-                  <th key={d} className="px-2 py-3 text-center" style={{ color: isToday ? T.brass : T.muted, fontSize: 11, background: isToday ? T.brass + "14" : "transparent" }}>
-                    {new Date(d).toLocaleDateString(undefined, { weekday: "narrow" })}
-                  </th>
-                );
-              })}
-              <th className="px-4 py-3 text-center" style={{ color: T.muted }}>Streak</th>
-              <th className="px-4 py-3 text-center" style={{ color: T.muted }}>30d</th>
-              <th className="w-16"></th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map(h => {
-              const cat = HABIT_CATEGORIES.find(c => c.id === (h.category || "other"));
-              return (
-                <tr key={h.id}
-                  draggable
-                  onDragStart={() => onDragStart(h.id)}
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={() => onDropOn(h.id)}
-                  style={{ borderBottom: `1px solid ${T.line}`, opacity: dragId === h.id ? 0.4 : 1 }}
-                >
-                  <td className="py-3 px-4">
-                    <div className="flex items-center gap-2">
-                      <GripVertical size={14} color={T.muted} style={{ cursor: "grab" }} />
-                      <span>{h.icon}</span>
-                      <button onClick={() => setDetailId(h.id)} className="text-left">
-                        <span style={{ color: T.text }}>{h.name}</span>
-                        {cat && <span className="ml-2 text-xs px-1.5 py-0.5 rounded-full" style={{ background: cat.color + "22", color: cat.color }}>{cat.label}</span>}
-                        {h.reminderTime && <Bell size={11} color={T.muted} className="inline ml-1.5" style={{ verticalAlign: "middle" }} />}
-                      </button>
-                    </div>
-                  </td>
-                  {week.map(d => {
-                    const done = !!h.completions[d];
-                    const isToday = d === today;
-                    return (
-                      <td key={d} className="text-center px-2 py-3" style={{ background: isToday ? T.brass + "0d" : "transparent" }}>
-                        <button aria-label={`${h.name} on ${d}`} onClick={() => toggle(h.id, d)} className={celebrateId === h.id && isToday ? "habit-pop" : ""}>
-                          {done
-                            ? <CheckCircle2 size={22} color={h.color} fill={h.color + "33"} />
-                            : <Circle size={22} color={T.line} />}
-                        </button>
-                      </td>
-                    );
-                  })}
-                  <td className="text-center px-4">
-                    <span className="inline-flex items-center gap-1 font-semibold" style={{ color: T.brass, fontFamily: "JetBrains Mono, monospace" }}>
-                      <Flame size={14} /> {streak(h)}
-                    </span>
-                  </td>
-                  <td className="text-center px-4">
-                    <span style={{ color: T.muted, fontFamily: "JetBrains Mono, monospace", fontSize: 12.5 }}>{completionPct(h)}%</span>
-                  </td>
-                  <td>
-                    <div className="flex items-center gap-0.5 justify-end pr-2">
-                      <IconBtn title="Edit habit" onClick={() => setEditId(h.id)}><Edit3 size={14} /></IconBtn>
-                      <IconBtn title={h.archived ? "Unarchive" : "Archive"} onClick={() => toggleArchive(h.id)}>
-                        {h.archived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
-                      </IconBtn>
-                      <IconBtn title="Delete habit" danger onClick={() => removeHabit(h.id)}><Trash2 size={14} /></IconBtn>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-            {visible.length === 0 && (
-              <tr><td colSpan={11} className="text-center py-10" style={{ color: T.muted }}>Nothing here for this filter.</td></tr>
-            )}
-          </tbody>
-        </table>
-      </Panel>
-
-      {showAdd && (
-        <Modal title="New habit" onClose={() => setShowAdd(false)}>
-          <div className="space-y-3">
-            <div className="grid grid-cols-3 gap-2">
-              <div>
-                <Eyebrow>Icon</Eyebrow>
-                <Input value={icon} onChange={e => setIcon(e.target.value)} maxLength={2} />
-              </div>
-              <div className="col-span-2">
-                <Eyebrow>Name</Eyebrow>
-                <Input autoFocus value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Meditate 10 min" onKeyDown={e => e.key === "Enter" && addHabit()} />
-              </div>
-            </div>
-            <div>
-              <Eyebrow>Category</Eyebrow>
-              <Select value={category} onChange={e => setCategory(e.target.value)}>
-                {HABIT_CATEGORIES.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
-              </Select>
-            </div>
-            <div>
-              <Eyebrow>Impact (how much this habit moves the needle)</Eyebrow>
-              <div className="flex gap-1.5">
-                {[1, 2, 3, 4, 5].map(n => (
-                  <button key={n} onClick={() => setImpactWeight(n)}
-                    className="flex-1 py-1.5 rounded-lg text-xs font-semibold"
-                    style={{ background: impactWeight === n ? T.brass + "33" : T.surface2, border: `1px solid ${impactWeight === n ? T.brass : T.line}`, color: impactWeight === n ? T.brass : T.muted }}>
-                    {n}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div>
-              <Eyebrow>Reminder (optional)</Eyebrow>
-              <Input type="time" value={reminderTime} onChange={e => setReminderTime(e.target.value)} />
-            </div>
-            <PrimaryBtn onClick={addHabit} style={{ width: "100%", justifyContent: "center" }}>Add habit</PrimaryBtn>
-          </div>
-        </Modal>
-      )}
-
-      {editHabit && (
-        <Modal title="Edit habit" onClose={() => setEditId(null)}>
-          <HabitEditForm habit={editHabit} onSave={(updates) => { updateHabit(editHabit.id, updates); setEditId(null); }} />
-        </Modal>
-      )}
-
-      {detailHabit && (
-        <HabitDetailDrawer habit={detailHabit} onClose={() => setDetailId(null)} streak={streak(detailHabit)} completionPct={completionPct(detailHabit)} />
-      )}
-    </div>
-  );
-}
-
-function HabitEditForm({ habit, onSave }) {
-  const [name, setName] = useState(habit.name);
-  const [icon, setIcon] = useState(habit.icon);
-  const [category, setCategory] = useState(habit.category || "other");
-  const [impactWeight, setImpactWeight] = useState(habit.impactWeight || 3);
-  const [reminderTime, setReminderTime] = useState(habit.reminderTime || "");
-  const [color, setColor] = useState(habit.color);
-  const colorOptions = [T.brass, T.teal, T.coral, T.violet, T.sky, T.gold];
-
-  const save = () => {
-    if (!name.trim()) return;
-    onSave({ name: name.trim(), icon, category, impactWeight, reminderTime, color });
-  };
-
-  return (
-    <div className="space-y-3">
-      <div className="grid grid-cols-3 gap-2">
-        <div>
-          <Eyebrow>Icon</Eyebrow>
-          <Input value={icon} onChange={e => setIcon(e.target.value)} maxLength={2} />
-        </div>
-        <div className="col-span-2">
-          <Eyebrow>Name</Eyebrow>
-          <Input value={name} onChange={e => setName(e.target.value)} onKeyDown={e => e.key === "Enter" && save()} />
-        </div>
-      </div>
-      <div>
-        <Eyebrow>Category</Eyebrow>
-        <Select value={category} onChange={e => setCategory(e.target.value)}>
-          {HABIT_CATEGORIES.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
-        </Select>
-      </div>
-      <div>
-        <Eyebrow>Color</Eyebrow>
-        <div className="flex gap-2">
-          {colorOptions.map(c => (
-            <button key={c} onClick={() => setColor(c)} className="w-7 h-7 rounded-full"
-              style={{ background: c, border: color === c ? `2px solid ${T.text}` : "2px solid transparent" }} />
-          ))}
-        </div>
-      </div>
-      <div>
-        <Eyebrow>Impact</Eyebrow>
-        <div className="flex gap-1.5">
-          {[1, 2, 3, 4, 5].map(n => (
-            <button key={n} onClick={() => setImpactWeight(n)}
-              className="flex-1 py-1.5 rounded-lg text-xs font-semibold"
-              style={{ background: impactWeight === n ? T.brass + "33" : T.surface2, border: `1px solid ${impactWeight === n ? T.brass : T.line}`, color: impactWeight === n ? T.brass : T.muted }}>
-              {n}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div>
-        <Eyebrow>Reminder</Eyebrow>
-        <Input type="time" value={reminderTime} onChange={e => setReminderTime(e.target.value)} />
-      </div>
-      <PrimaryBtn onClick={save} style={{ width: "100%", justifyContent: "center" }}>Save changes</PrimaryBtn>
-    </div>
-  );
-}
-
-function HabitHeatmap({ completions, color }) {
-  const days = daysAgoArr(70);
-  const weeks = [];
-  for (let i = 0; i < days.length; i += 7) weeks.push(days.slice(i, i + 7));
-  return (
-    <div className="flex gap-1">
-      {weeks.map((wk, wi) => (
-        <div key={wi} className="flex flex-col gap-1">
-          {wk.map(d => (
-            <div key={d} title={d} style={{ width: 10, height: 10, borderRadius: 2, background: completions[d] ? color : T.surface2 }} />
-          ))}
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function HabitDetailDrawer({ habit, onClose, streak, completionPct }) {
-  const cat = HABIT_CATEGORIES.find(c => c.id === (habit.category || "other"));
-  return (
-    <div className="fixed inset-0 z-50 flex justify-end" style={{ background: "rgba(6,8,11,0.6)", backdropFilter: "blur(4px)" }} onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className="h-full w-full max-w-sm overflow-y-auto" style={{ background: T.surface2, borderLeft: `1px solid ${T.line}` }}>
-        <div className="flex items-center justify-between px-5 py-4" style={{ borderBottom: `1px solid ${T.line}` }}>
-          <div className="flex items-center gap-2">
-            <span style={{ fontSize: 22 }}>{habit.icon}</span>
-            <div style={{ fontFamily: "Fraunces, serif", fontSize: 18, color: T.text }}>{habit.name}</div>
-          </div>
-          <IconBtn title="Close" onClick={onClose}><X size={18} /></IconBtn>
-        </div>
-        <div className="p-5 space-y-4">
-          {cat && <span className="text-xs px-2 py-1 rounded-full" style={{ background: cat.color + "22", color: cat.color }}>{cat.label}</span>}
-          <div className="grid grid-cols-3 gap-3">
-            <Panel style={{ padding: 12 }}>
-              <div className="text-xs" style={{ color: T.muted }}>Streak</div>
-              <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 18, color: T.brass }}>{streak}</div>
-            </Panel>
-            <Panel style={{ padding: 12 }}>
-              <div className="text-xs" style={{ color: T.muted }}>30-day</div>
-              <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 18, color: T.text }}>{completionPct}%</div>
-            </Panel>
-            <Panel style={{ padding: 12 }}>
-              <div className="text-xs" style={{ color: T.muted }}>Impact</div>
-              <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 18, color: T.violet }}>{habit.impactWeight || 3}/5</div>
-            </Panel>
-          </div>
-          <div>
-            <Eyebrow>Last 10 weeks</Eyebrow>
-            <HabitHeatmap completions={habit.completions} color={habit.color} />
-          </div>
-          {habit.reminderTime && (
-            <div className="flex items-center gap-2 text-sm" style={{ color: T.muted }}>
-              <Bell size={14} /> Reminder set for {fmtTime12(habit.reminderTime)}
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
 
 /* ================= GOALS module ================= */
 
@@ -1422,863 +882,9 @@ function GoalDetailDrawer({ goal, habits, tasks, onClose, onUpdate, onDelete }) 
   );
 }
 
-function GoalsModule({ goals, setGoals, habits, tasks }) {
-  const [showAdd, setShowAdd] = useState(false);
-  const [title, setTitle] = useState("");
-  const [category, setCategory] = useState("Personal");
-  const [priority, setPriority] = useState("Medium");
-  const [targetDate, setTargetDate] = useState("");
-  const [filter, setFilter] = useState("active"); // Feature 6: active / archived / all
-  const [detailId, setDetailId] = useState(null);
-  const [dragId, setDragId] = useState(null); // Feature: drag & drop reorder
-
-  const togglePin = (id) => setGoals(goals.map(g => g.id === id ? { ...g, pinned: !g.pinned } : g));
-
-  // Reorders the underlying `goals` array by moving the dragged goal to the
-  // dropped-on goal's position — works regardless of which filter tab is
-  // active, since it always operates on the full list by id.
-  const reorderGoals = (targetId) => {
-    if (!dragId || dragId === targetId) return;
-    const list = [...goals];
-    const from = list.findIndex(g => g.id === dragId);
-    const to = list.findIndex(g => g.id === targetId);
-    if (from === -1 || to === -1) return;
-    const [moved] = list.splice(from, 1);
-    list.splice(to, 0, moved);
-    setGoals(list);
-    setDragId(null);
-  };
-
-  const addGoal = () => {
-    if (!title.trim()) return;
-    setGoals([...goals, {
-      id: uid(), title: title.trim(), category, priority, targetDate, progress: 0,
-      milestones: [], archived: false, pinned: false, linkedHabitIds: [], linkedTaskIds: [],
-      notes: "", links: [], progressHistory: [{ date: todayStr(), progress: 0 }],
-    }]);
-    setTitle(""); setTargetDate(""); setPriority("Medium"); setShowAdd(false);
-  };
-
-  const removeGoal = (id) => { setGoals(goals.filter(g => g.id !== id)); if (detailId === id) setDetailId(null); };
-  const updateGoal = (id, updates) => setGoals(goals.map(g => g.id === id ? { ...g, ...updates } : g));
-  const toggleArchive = (id) => setGoals(goals.map(g => g.id === id ? { ...g, archived: !g.archived } : g));
-
-  const toggleMilestone = (gid, mid) => {
-    setGoals(goals.map(g => {
-      if (g.id !== gid) return g;
-      const milestones = g.milestones.map(m => m.id === mid ? { ...m, done: !m.done } : m);
-      const doneCount = milestones.filter(m => m.done).length;
-      const progress = milestones.length ? Math.round((doneCount / milestones.length) * 100) : g.progress;
-      return logGoalProgress({ ...g, milestones }, progress);
-    }));
-  };
-
-  const addMilestone = (gid, text) => {
-    if (!text.trim()) return;
-    setGoals(goals.map(g => g.id === gid ? { ...g, milestones: [...g.milestones, { id: uid(), text: text.trim(), done: false }] } : g));
-  };
-
-  const catColor = { Health: T.coral, Finance: T.teal, Career: T.brass, Personal: T.violet };
-
-  const visibleGoals = goals
-    .filter(g => {
-      if (filter === "active") return !g.archived;
-      if (filter === "archived") return !!g.archived;
-      return true;
-    })
-    // Array.prototype.sort is stable, so pinned goals float to the top
-    // while preserving whatever order drag-and-drop last set.
-    .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
-
-  const detailGoal = goals.find(g => g.id === detailId);
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between flex-wrap gap-3">
-        <div>
-          <Eyebrow color={T.violet}>Long-range Trajectory</Eyebrow>
-          <h2 style={{ fontFamily: "Fraunces, serif", fontSize: 26, color: T.text }}>Goals</h2>
-        </div>
-        <PrimaryBtn color={T.violet} onClick={() => setShowAdd(true)}><Plus size={16} /> New goal</PrimaryBtn>
-      </div>
-
-      {/* Feature 6: archive filter */}
-      <div className="flex gap-2">
-        {[{ id: "active", label: "Active" }, { id: "archived", label: "Archived" }, { id: "all", label: "All" }].map(f => (
-          <button key={f.id} onClick={() => setFilter(f.id)}
-            className="px-3 py-1.5 rounded-full text-xs font-semibold"
-            style={{ background: filter === f.id ? T.violet + "22" : T.surface2, color: filter === f.id ? T.violet : T.muted, border: `1px solid ${filter === f.id ? T.violet : T.line}` }}>
-            {f.label}
-          </button>
-        ))}
-      </div>
-
-      <div className="grid md:grid-cols-2 gap-4">
-        {visibleGoals.map(g => {
-          const color = catColor[g.category] || T.violet;
-          const prColor = (GOAL_PRIORITY[g.priority] || GOAL_PRIORITY.Medium).color;
-          const countdown = goalCountdown(g.targetDate);
-          const linkedHabitCount = (g.linkedHabitIds || []).length;
-          const linkedTaskCount = (g.linkedTaskIds || []).length;
-          const grad = GRAD[color] || [color, color];
-
-          return (
-            <Panel
-              key={g.id}
-              style={{ padding: 18, opacity: dragId === g.id ? 0.4 : g.archived ? 0.6 : 1 }}
-              draggable
-              onDragStart={() => setDragId(g.id)}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={() => reorderGoals(g.id)}
-            >
-              <div className="flex items-start justify-between">
-                <div className="flex items-start gap-2">
-                  <GripVertical size={15} color={T.muted} style={{ cursor: "grab", marginTop: 3, flexShrink: 0 }} />
-                  <div>
-                    <div className="flex items-center gap-2 mb-1">
-                      <span className="text-xs font-semibold uppercase tracking-widest" style={{ color }}>{g.category}</span>
-                      <span className="flex items-center gap-1 text-xs font-semibold" style={{ color: prColor }}>
-                        <span style={{ width: 6, height: 6, borderRadius: 999, background: prColor }} /> {g.priority || "Medium"}
-                      </span>
-                    </div>
-                    <button onClick={() => setDetailId(g.id)} className="text-left">
-                      <div style={{ fontFamily: "Fraunces, serif", fontSize: 18, color: T.text }}>{g.title}</div>
-                    </button>
-                    <div className="flex items-center gap-3 mt-1">
-                      {countdown && (
-                        <span className="flex items-center gap-1 text-xs" style={{ color: countdown.color }}>
-                          <Hourglass size={11} /> {countdown.text}
-                        </span>
-                      )}
-                      {(linkedHabitCount > 0 || linkedTaskCount > 0) && (
-                        <span className="flex items-center gap-1 text-xs" style={{ color: T.muted }}>
-                          <Link2 size={11} /> {linkedHabitCount} habit{linkedHabitCount === 1 ? "" : "s"} · {linkedTaskCount} task{linkedTaskCount === 1 ? "" : "s"}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-                <div className="flex items-center gap-0.5">
-                  <IconBtn title={g.pinned ? "Unpin goal" : "Pin goal"} onClick={() => togglePin(g.id)}>
-                    <Star size={15} color={g.pinned ? T.gold : T.muted} fill={g.pinned ? T.gold : "none"} />
-                  </IconBtn>
-                  <IconBtn title={g.archived ? "Unarchive" : "Archive"} onClick={() => toggleArchive(g.id)}>
-                    {g.archived ? <ArchiveRestore size={15} /> : <Archive size={15} />}
-                  </IconBtn>
-                  <IconBtn title="Delete goal" danger onClick={() => removeGoal(g.id)}><Trash2 size={15} /></IconBtn>
-                </div>
-              </div>
-
-              <div className="mt-3">
-                <div className="h-2 rounded-full overflow-hidden" style={{ background: T.surface2 }}>
-                  <div style={{ width: `${g.progress}%`, height: "100%", background: `linear-gradient(90deg, ${grad[0]}, ${grad[1]})`, transition: "width .4s" }} />
-                </div>
-                <div className="text-right text-xs mt-1 font-mono" style={{ color: T.muted }}>{g.progress}%</div>
-              </div>
-
-              <div className="mt-2">
-                <GoalTrendChart history={g.progressHistory} color={color} />
-              </div>
-
-              <div className="mt-2">
-                <PredictionLine goal={g} />
-              </div>
-
-              {g.progress >= 100 && !g.archived && (
-                <button onClick={() => toggleArchive(g.id)} className="mt-2 text-xs font-semibold flex items-center gap-1" style={{ color: T.teal }}>
-                  <Archive size={12} /> Complete — archive this goal
-                </button>
-              )}
-
-              <div className="mt-3 space-y-1.5">
-                {g.milestones.map(m => (
-                  <button key={m.id} onClick={() => toggleMilestone(g.id, m.id)} className="flex items-center gap-2 text-sm w-full text-left">
-                    {m.done ? <CheckCircle2 size={16} color={color} /> : <Circle size={16} color={T.line} />}
-                    <span style={{ color: m.done ? T.muted : T.text, textDecoration: m.done ? "line-through" : "none" }}>{m.text}</span>
-                  </button>
-                ))}
-              </div>
-
-              <MilestoneAdder onAdd={(text) => addMilestone(g.id, text)} color={color} />
-
-              <button onClick={() => setDetailId(g.id)} className="mt-3 text-xs font-semibold" style={{ color: T.muted }}>
-                View details →
-              </button>
-            </Panel>
-          );
-        })}
-        {visibleGoals.length === 0 && (
-          <div className="col-span-2 text-center py-10" style={{ color: T.muted }}>
-            {filter === "archived" ? "No archived goals." : "No goals yet — set your first trajectory."}
-          </div>
-        )}
-      </div>
-
-      {showAdd && (
-        <Modal title="New goal" onClose={() => setShowAdd(false)}>
-          <div className="space-y-3">
-            <div>
-              <Eyebrow>Title</Eyebrow>
-              <Input autoFocus value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. Launch my side project" />
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Eyebrow>Category</Eyebrow>
-                <Select value={category} onChange={e => setCategory(e.target.value)}>
-                  {["Personal", "Health", "Finance", "Career"].map(c => <option key={c}>{c}</option>)}
-                </Select>
-              </div>
-              <div>
-                <Eyebrow>Priority</Eyebrow>
-                <Select value={priority} onChange={e => setPriority(e.target.value)}>
-                  {["High", "Medium", "Low"].map(p => <option key={p}>{p}</option>)}
-                </Select>
-              </div>
-            </div>
-            <div>
-              <Eyebrow>Target date</Eyebrow>
-              <Input type="date" value={targetDate} onChange={e => setTargetDate(e.target.value)} />
-            </div>
-            <PrimaryBtn color={T.violet} onClick={addGoal} style={{ width: "100%", justifyContent: "center" }}>Add goal</PrimaryBtn>
-          </div>
-        </Modal>
-      )}
-
-      {detailGoal && (
-        <GoalDetailDrawer goal={detailGoal} habits={habits} tasks={tasks} onClose={() => setDetailId(null)} onUpdate={updateGoal} onDelete={removeGoal} />
-      )}
-    </div>
-  );
-}
-
-function MilestoneAdder({ onAdd, color }) {
-  const [v, setV] = useState("");
-  return (
-    <div className="flex gap-2 mt-3">
-      <Input
-        placeholder="Add milestone…" value={v} onChange={e => setV(e.target.value)}
-        onKeyDown={e => { if (e.key === "Enter") { onAdd(v); setV(""); } }}
-      />
-      <button
-        aria-label="Add milestone"
-        onClick={() => { onAdd(v); setV(""); }}
-        className="px-3 rounded-lg" style={{ background: T.surface2, color, border: `1px solid ${T.line}` }}
-      >
-        <Plus size={16} />
-      </button>
-    </div>
-  );
-}
-
 /* ================= FINANCE module ================= */
 
-function FinanceModule({ tx, setTx }) {
-  const [showAdd, setShowAdd] = useState(false);
-  const [type, setType] = useState("expense");
-  const [category, setCategory] = useState("Groceries");
-  const [amount, setAmount] = useState("");
-  const [note, setNote] = useState("");
-
-  const income = tx.filter(t => t.type === "income").reduce((s, t) => s + t.amount, 0);
-  const expense = tx.filter(t => t.type === "expense").reduce((s, t) => s + t.amount, 0);
-  const net = income - expense;
-
-  const byCategory = useMemo(() => {
-    const m = {};
-    tx.filter(t => t.type === "expense").forEach(t => { m[t.category] = (m[t.category] || 0) + t.amount; });
-    return Object.entries(m).map(([name, value]) => ({ name, value }));
-  }, [tx]);
-
-  const trend = useMemo(() => {
-    const days = daysAgoArr(14);
-    let running = 0;
-    return days.map(d => {
-      const dayNet = tx.filter(t => t.date === d).reduce((s, t) => s + (t.type === "income" ? t.amount : -t.amount), 0);
-      running += dayNet;
-      return { date: fmtDate(d), balance: Math.round(running * 100) / 100 };
-    });
-  }, [tx]);
-
-  const pieColors = [T.teal, T.brass, T.coral, T.violet, "#5B8DEF", "#F2B84B"];
-
-  const addTx = () => {
-    const amt = parseFloat(amount);
-    if (!amt || amt <= 0) return;
-    setTx([{ id: uid(), date: todayStr(), type, category, amount: amt, note }, ...tx]);
-    setAmount(""); setNote(""); setShowAdd(false);
-  };
-
-  const removeTx = (id) => setTx(tx.filter(t => t.id !== id));
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <Eyebrow color={T.teal}>Capital & Flow</Eyebrow>
-          <h2 style={{ fontFamily: "Fraunces, serif", fontSize: 26, color: T.text }}>Finance</h2>
-        </div>
-        <PrimaryBtn color={T.teal} onClick={() => setShowAdd(true)}><Plus size={16} /> Log transaction</PrimaryBtn>
-      </div>
-
-      <div className="grid grid-cols-3 gap-4">
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow>Income</Eyebrow>
-          <div className="flex items-center gap-1" style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 22, color: T.teal }}>
-            <TrendingUp size={18} /> {fmtMoney(income)}
-          </div>
-        </Panel>
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow>Expenses</Eyebrow>
-          <div className="flex items-center gap-1" style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 22, color: T.coral }}>
-            <TrendingDown size={18} /> {fmtMoney(expense)}
-          </div>
-        </Panel>
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow>Net</Eyebrow>
-          <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 22, color: net >= 0 ? T.text : T.coral }}>
-            {fmtMoney(net)}
-          </div>
-        </Panel>
-      </div>
-
-      <div className="grid md:grid-cols-3 gap-4">
-        <Panel style={{ padding: 16 }} className="md:col-span-2">
-          <Eyebrow>14-day balance trend</Eyebrow>
-          <div style={{ height: 220 }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={trend}>
-                <defs>
-                  <linearGradient id="bal" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor={T.teal} stopOpacity={0.4} />
-                    <stop offset="100%" stopColor={T.teal} stopOpacity={0} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid stroke={T.line} strokeDasharray="3 3" vertical={false} />
-                <XAxis dataKey="date" stroke={T.muted} fontSize={11} tickLine={false} axisLine={false} />
-                <YAxis stroke={T.muted} fontSize={11} tickLine={false} axisLine={false} />
-                <Tooltip contentStyle={{ background: T.surface2, border: `1px solid ${T.line}`, borderRadius: 8, color: T.text }} />
-                <Area type="monotone" dataKey="balance" stroke={T.teal} fill="url(#bal)" strokeWidth={2} />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        </Panel>
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow>Spend by category</Eyebrow>
-          <div style={{ height: 220 }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <PieChart>
-                <Pie data={byCategory} dataKey="value" nameKey="name" innerRadius={45} outerRadius={75} paddingAngle={3}>
-                  {byCategory.map((_, i) => <Cell key={i} fill={pieColors[i % pieColors.length]} />)}
-                </Pie>
-                <Tooltip contentStyle={{ background: T.surface2, border: `1px solid ${T.line}`, borderRadius: 8, color: T.text }} />
-              </PieChart>
-            </ResponsiveContainer>
-          </div>
-        </Panel>
-      </div>
-
-      <Panel style={{ padding: 0 }}>
-        <div className="px-4 py-3" style={{ borderBottom: `1px solid ${T.line}` }}>
-          <Eyebrow>Recent transactions</Eyebrow>
-        </div>
-        <div>
-          {tx.slice(0, 10).map(t => (
-            <div key={t.id} className="flex items-center justify-between px-4 py-3" style={{ borderBottom: `1px solid ${T.line}` }}>
-              <div>
-                <div style={{ color: T.text, fontSize: 14 }}>{t.note || t.category}</div>
-                <div style={{ color: T.muted, fontSize: 12 }}>{t.category} · {fmtDate(t.date)}</div>
-              </div>
-              <div className="flex items-center gap-3">
-                <div style={{ fontFamily: "JetBrains Mono, monospace", color: t.type === "income" ? T.teal : T.coral }}>
-                  {t.type === "income" ? "+" : "-"}{fmtMoney(t.amount).replace("-", "")}
-                </div>
-                <IconBtn title="Delete transaction" danger onClick={() => removeTx(t.id)}><Trash2 size={14} /></IconBtn>
-              </div>
-            </div>
-          ))}
-          {tx.length === 0 && <div className="text-center py-10" style={{ color: T.muted }}>No transactions yet.</div>}
-        </div>
-      </Panel>
-
-      {showAdd && (
-        <Modal title="Log transaction" onClose={() => setShowAdd(false)}>
-          <div className="space-y-3">
-            <div className="flex gap-2">
-              {["expense", "income"].map(tp => (
-                <button key={tp} onClick={() => setType(tp)}
-                  className="flex-1 py-2 rounded-lg text-sm font-semibold capitalize"
-                  style={{ background: type === tp ? (tp === "income" ? T.teal : T.coral) : T.surface2, color: type === tp ? "#12141A" : T.muted }}>
-                  {tp}
-                </button>
-              ))}
-            </div>
-            <div>
-              <Eyebrow>Category</Eyebrow>
-              <Select value={category} onChange={e => setCategory(e.target.value)}>
-                {["Groceries", "Rent", "Transport", "Dining", "Salary", "Investing", "Entertainment", "Health", "Other"].map(c => <option key={c}>{c}</option>)}
-              </Select>
-            </div>
-            <div>
-              <Eyebrow>Amount</Eyebrow>
-              <Input type="number" step="0.01" value={amount} onChange={e => setAmount(e.target.value)} placeholder="0.00" />
-            </div>
-            <div>
-              <Eyebrow>Note (optional)</Eyebrow>
-              <Input value={note} onChange={e => setNote(e.target.value)} placeholder="e.g. Weekly shop" />
-            </div>
-            <PrimaryBtn color={T.teal} onClick={addTx} style={{ width: "100%", justifyContent: "center" }}>Save</PrimaryBtn>
-          </div>
-        </Modal>
-      )}
-    </div>
-  );
-}
-
-/* ================= FITNESS module ================= */
-
-const WORKOUT_SOURCES = [
-  { id: "Manual", label: "Manual", color: T.violet },
-  { id: "Strava", label: "Strava", color: T.coral },
-  { id: "Hevy", label: "Hevy", color: T.sky },
-];
-const sourceColor = (src) => (WORKOUT_SOURCES.find(s => s.id === src) || WORKOUT_SOURCES[0]).color;
-
-// ---- Feature: Personal Records ----
-// Scans every workout's `exercises` array (each exercise has one or more
-// {weight, reps} sets) and keeps the heaviest set ever logged per exercise
-// name — regardless of whether it came from a manual entry, Strava, or Hevy.
-function computePRs(workouts) {
-  const map = {};
-  workouts.forEach(w => {
-    (w.exercises || []).forEach(ex => {
-      const bestSet = (ex.sets || []).reduce((max, s) => (s.weight > max.weight ? s : max), { weight: 0, reps: 0 });
-      if (bestSet.weight <= 0) return;
-      const key = ex.name.trim().toLowerCase();
-      if (!map[key] || bestSet.weight > map[key].weight) {
-        map[key] = { name: ex.name.trim(), weight: bestSet.weight, reps: bestSet.reps, date: w.date, source: w.source || "Manual" };
-      }
-    });
-  });
-  return Object.values(map).sort((a, b) => b.date.localeCompare(a.date));
-}
-
-function PersonalRecordsPanel({ workouts }) {
-  const prs = useMemo(() => computePRs(workouts), [workouts]);
-  const weekAgo = daysAgoArr(7)[0];
-
-  return (
-    <Panel style={{ padding: 16 }}>
-      <div className="flex items-center justify-between mb-3">
-        <Eyebrow icon={Trophy} color={T.gold}>Personal Records</Eyebrow>
-        <span style={{ color: T.muted, fontSize: 11 }}>{prs.length} tracked</span>
-      </div>
-      {prs.length === 0 ? (
-        <div style={{ color: T.muted, fontSize: 12.5 }}>Log a strength set (or import from Hevy) to start tracking PRs.</div>
-      ) : (
-        <div className="space-y-2">
-          {prs.map(pr => {
-            const isNew = pr.date >= weekAgo;
-            return (
-              <div key={pr.name} className="flex items-center justify-between text-sm">
-                <div className="flex items-center gap-2">
-                  <span style={{ color: T.text }}>{pr.name}</span>
-                  {isNew && <span className="text-xs px-1.5 py-0.5 rounded-full font-semibold" style={{ background: T.gold + "22", color: T.gold }}>NEW</span>}
-                </div>
-                <div className="flex items-center gap-2 text-xs" style={{ color: T.muted }}>
-                  <span style={{ fontFamily: "JetBrains Mono, monospace", color: T.text }}>{pr.weight}kg × {pr.reps}</span>
-                  <span>{fmtDate(pr.date)}</span>
-                  <span style={{ width: 6, height: 6, borderRadius: 999, background: sourceColor(pr.source) }} />
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </Panel>
-  );
-}
-
-// ---- Feature: weekly training summary (Strava + Hevy + Manual) ----
-function weeklyChartData(workouts) {
-  const week = daysAgoArr(7);
-  return week.map(d => {
-    const entry = { date: fmtDate(d) };
-    WORKOUT_SOURCES.forEach(src => {
-      entry[src.id] = workouts.filter(w => w.date === d && (w.source || "Manual") === src.id).reduce((s, w) => s + w.duration, 0);
-    });
-    return entry;
-  });
-}
-
-function WeeklyTrainingSummary({ workouts }) {
-  const chartData = useMemo(() => weeklyChartData(workouts), [workouts]);
-  const week = daysAgoArr(7);
-  const bySource = WORKOUT_SOURCES.map(src => {
-    const items = workouts.filter(w => week.includes(w.date) && (w.source || "Manual") === src.id);
-    return { ...src, minutes: items.reduce((s, w) => s + w.duration, 0), calories: items.reduce((s, w) => s + w.calories, 0), sessions: items.length };
-  });
-
-  return (
-    <Panel style={{ padding: 16 }}>
-      <Eyebrow color={T.coral}>Weekly Training Summary</Eyebrow>
-      <div className="grid grid-cols-3 gap-3 my-3">
-        {bySource.map(s => (
-          <div key={s.id}>
-            <div className="flex items-center gap-1.5 mb-0.5">
-              <span style={{ width: 7, height: 7, borderRadius: 999, background: s.color }} />
-              <span style={{ color: T.muted, fontSize: 11 }}>{s.label}</span>
-            </div>
-            <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 16, color: T.text }}>{s.minutes} min</div>
-            <div style={{ color: T.muted, fontSize: 10.5 }}>{s.sessions} session{s.sessions === 1 ? "" : "s"} · {s.calories} kcal</div>
-          </div>
-        ))}
-      </div>
-      <div style={{ height: 140 }}>
-        <ResponsiveContainer width="100%" height="100%">
-          <BarChart data={chartData}>
-            <CartesianGrid stroke={T.line} strokeDasharray="3 3" vertical={false} />
-            <XAxis dataKey="date" stroke={T.muted} fontSize={10} tickLine={false} axisLine={false} />
-            <YAxis stroke={T.muted} fontSize={10} tickLine={false} axisLine={false} />
-            <Tooltip contentStyle={{ background: T.surface2, border: `1px solid ${T.line}`, borderRadius: 8, color: T.text }} />
-            {WORKOUT_SOURCES.map(src => (
-              <Bar key={src.id} dataKey={src.id} stackId="a" fill={src.color} radius={src.id === "Hevy" ? [4, 4, 0, 0] : [0, 0, 0, 0]} />
-            ))}
-          </BarChart>
-        </ResponsiveContainer>
-      </div>
-    </Panel>
-  );
-}
-
-// ---- Feature: workout calendar synced from both apps ----
-function WorkoutCalendar({ workouts }) {
-  const [monthOffset, setMonthOffset] = useState(0);
-  const [selectedDay, setSelectedDay] = useState(null);
-  const base = new Date();
-  base.setDate(1);
-  base.setMonth(base.getMonth() + monthOffset);
-  const year = base.getFullYear(), month = base.getMonth();
-  const firstDow = new Date(year, month, 1).getDay();
-  const daysInMonth = new Date(year, month + 1, 0).getDate();
-  const cells = [...Array(firstDow).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
-  const dateStr = (day) => `${year}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-
-  const workoutsOn = (day) => workouts.filter(w => w.date === dateStr(day));
-  const sourcesOn = (day) => [...new Set(workoutsOn(day).map(w => w.source || "Manual"))];
-
-  const selectedWorkouts = selectedDay ? workouts.filter(w => w.date === selectedDay) : [];
-
-  return (
-    <Panel style={{ padding: 16 }}>
-      <div className="flex items-center justify-between mb-2">
-        <Eyebrow icon={Calendar} color={T.violet}>Workout Calendar</Eyebrow>
-        <div className="flex items-center gap-1">
-          <IconBtn title="Previous month" onClick={() => setMonthOffset(m => m - 1)}><ChevronLeft size={16} /></IconBtn>
-          <span className="text-xs" style={{ color: T.muted, width: 90, textAlign: "center" }}>{base.toLocaleDateString(undefined, { month: "long", year: "numeric" })}</span>
-          <IconBtn title="Next month" onClick={() => setMonthOffset(m => m + 1)}><ChevronRight size={16} /></IconBtn>
-        </div>
-      </div>
-      <div className="grid grid-cols-7 gap-1 text-center mb-1">
-        {["S", "M", "T", "W", "T", "F", "S"].map((d, i) => <div key={i} style={{ color: T.muted, fontSize: 10 }}>{d}</div>)}
-      </div>
-      <div className="grid grid-cols-7 gap-1">
-        {cells.map((day, i) => {
-          if (!day) return <div key={i} />;
-          const ds = dateStr(day);
-          const isToday = ds === todayStr();
-          const srcs = sourcesOn(day);
-          return (
-            <button
-              key={i} onClick={() => srcs.length && setSelectedDay(ds === selectedDay ? null : ds)}
-              className="flex flex-col items-center justify-center rounded-lg"
-              style={{ aspectRatio: "1", background: ds === selectedDay ? T.violet + "22" : isToday ? T.brass + "18" : T.surface2, border: isToday ? `1px solid ${T.brass}` : `1px solid transparent` }}
-            >
-              <span style={{ fontSize: 11, color: isToday ? T.brass : T.text }}>{day}</span>
-              <div className="flex gap-0.5 mt-0.5">
-                {srcs.map(s => <span key={s} style={{ width: 4, height: 4, borderRadius: 999, background: sourceColor(s) }} />)}
-              </div>
-            </button>
-          );
-        })}
-      </div>
-      <div className="flex items-center gap-3 mt-3 text-xs" style={{ color: T.muted }}>
-        {WORKOUT_SOURCES.map(s => (
-          <span key={s.id} className="flex items-center gap-1"><span style={{ width: 7, height: 7, borderRadius: 999, background: s.color }} /> {s.label}</span>
-        ))}
-      </div>
-      {selectedWorkouts.length > 0 && (
-        <div className="mt-3 pt-3 space-y-1.5" style={{ borderTop: `1px solid ${T.line}` }}>
-          {selectedWorkouts.map(w => (
-            <div key={w.id} className="flex items-center justify-between text-sm">
-              <span style={{ color: T.text }}>{w.type}</span>
-              <span style={{ color: T.muted, fontSize: 11.5 }}>{w.duration} min · {w.calories} kcal · {w.source || "Manual"}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </Panel>
-  );
-}
-
-// ---- Feature: weight + body measurement trends ----
-function WeightMeasurementTrend({ weight }) {
-  const [metric, setMetric] = useState("weight");
-  const metrics = [
-    { id: "weight", label: "Weight", unit: "kg", color: T.coral },
-    { id: "waist", label: "Waist", unit: "cm", color: T.sky },
-    { id: "chest", label: "Chest", unit: "cm", color: T.brass },
-    { id: "arms", label: "Arms", unit: "cm", color: T.violet },
-  ];
-  const available = metrics.filter(m => weight.some(w => w[m.id] != null));
-  const active = available.find(m => m.id === metric) || available[0] || metrics[0];
-
-  useEffect(() => {
-    if (available.length > 0 && !available.some(m => m.id === metric)) {
-      setMetric(available[0].id);
-    }
-  }, [available, metric]);
-
-  const data = useMemo(() =>
-    [...weight]
-      .filter(w => w[active.id] != null)
-      .sort((a, b) => a.date.localeCompare(b.date))
-      .map(w => ({ date: fmtDate(w.date), value: Math.round(w[active.id] * 10) / 10 })),
-    [weight, active.id]);
-
-  return (
-    <Panel style={{ padding: 16 }}>
-      <div className="flex items-center justify-between mb-2 flex-wrap gap-2">
-        <Eyebrow icon={TrendingUp} color={active.color}>Weight & Measurement Trends</Eyebrow>
-        <div className="flex gap-1 flex-wrap">
-          {available.length > 0 ? available.map(m => (
-            <button key={m.id} onClick={() => setMetric(m.id)}
-              className="text-xs px-2 py-0.5 rounded-full font-semibold"
-              style={{ background: metric === m.id ? m.color + "22" : T.surface2, color: metric === m.id ? m.color : T.muted, border: `1px solid ${metric === m.id ? m.color : T.line}` }}>
-              {m.label}
-            </button>
-          )) : (
-            <div style={{ color: T.muted, fontSize: 13 }}>No weight or measurement data logged yet.</div>
-          )}
-        </div>
-      </div>
-      {data.length > 0 ? (
-        <div style={{ height: 200 }}>
-          <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={data}>
-              <CartesianGrid stroke={T.line} strokeDasharray="3 3" vertical={false} />
-              <XAxis dataKey="date" stroke={T.muted} fontSize={11} tickLine={false} axisLine={false} />
-              <YAxis stroke={T.muted} fontSize={11} tickLine={false} axisLine={false} domain={["dataMin - 1", "dataMax + 1"]} />
-              <Tooltip contentStyle={{ background: T.surface2, border: `1px solid ${T.line}`, borderRadius: 8, color: T.text }} formatter={(v) => [`${v} ${active.unit}`, active.label]} />
-              <Line type="monotone" dataKey="value" stroke={active.color} strokeWidth={2} dot={false} />
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
-      ) : (
-        <div className="flex items-center justify-center h-40 text-sm" style={{ color: T.muted }}>No trends available yet.</div>
-      )}
-    </Panel>
-  );
-}
-
-// ---- Log entry modal: workout (+ optional exercise sets for PRs), or weight & measurements ----
-function ExerciseSetRow({ ex, onChange, onRemove }) {
-  return (
-    <div className="flex flex-wrap gap-1.5 items-center">
-      <Input value={ex.name} onChange={e => onChange({ ...ex, name: e.target.value })} placeholder="Exercise (e.g. Bench Press)" style={{ flex: "2 1 140px" }} />
-      <Input type="number" value={ex.weight} onChange={e => onChange({ ...ex, weight: e.target.value })} placeholder="kg" style={{ flex: "1 1 60px" }} />
-      <Input type="number" value={ex.reps} onChange={e => onChange({ ...ex, reps: e.target.value })} placeholder="reps" style={{ flex: "1 1 60px" }} />
-      <IconBtn title="Remove exercise" danger onClick={onRemove}><Trash2 size={14} /></IconBtn>
-    </div>
-  );
-}
-
-function FitnessModule({ workouts, setWorkouts, weight, setWeight }) {
-  const [showAdd, setShowAdd] = useState(false);
-  const [addType, setAddType] = useState("workout");
-  const [wType, setWType] = useState("Run");
-  const [source, setSource] = useState("Manual");
-  const [duration, setDuration] = useState("");
-  const [calories, setCalories] = useState("");
-  const [exercises, setExercises] = useState([]);
-  const [wVal, setWVal] = useState("");
-  const [waist, setWaist] = useState("");
-  const [chest, setChest] = useState("");
-  const [arms, setArms] = useState("");
-  const [hips, setHips] = useState("");
-
-  const weekMinutes = useMemo(() => {
-    const week = daysAgoArr(7);
-    return workouts.filter(w => week.includes(w.date)).reduce((s, w) => s + w.duration, 0);
-  }, [workouts]);
-
-  const latestWeight = useMemo(() => {
-    const sorted = [...weight].sort((a, b) => a.date.localeCompare(b.date));
-    return sorted.length ? sorted[sorted.length - 1].value : null;
-  }, [weight]);
-
-  const addExerciseRow = () => setExercises([...exercises, { name: "", weight: "", reps: "" }]);
-  const updateExerciseRow = (i, ex) => setExercises(exercises.map((e, idx) => idx === i ? ex : e));
-  const removeExerciseRow = (i) => setExercises(exercises.filter((_, idx) => idx !== i));
-
-  const addEntry = () => {
-    if (addType === "workout") {
-      const dur = parseFloat(duration) || 0;
-      const cal = parseFloat(calories) || 0;
-      if (!dur) return;
-      const cleanExercises = exercises
-        .filter(e => e.name.trim() && parseFloat(e.weight) > 0)
-        .map(e => ({ name: e.name.trim(), sets: [{ weight: parseFloat(e.weight), reps: parseInt(e.reps, 10) || 0 }] }));
-      setWorkouts([{ id: uid(), date: todayStr(), type: wType, duration: dur, calories: cal, source, exercises: cleanExercises }, ...workouts]);
-      setDuration(""); setCalories(""); setExercises([]);
-    } else {
-      const v = parseFloat(wVal);
-      if (!v) return;
-      const entry = { id: uid(), date: todayStr(), value: v };
-      if (waist) entry.waist = parseFloat(waist);
-      if (chest) entry.chest = parseFloat(chest);
-      if (arms) entry.arms = parseFloat(arms);
-      if (hips) entry.hips = parseFloat(hips);
-      setWeight([...weight, entry]);
-      setWVal(""); setWaist(""); setChest(""); setArms(""); setHips("");
-    }
-    setShowAdd(false);
-  };
-
-  const removeWorkout = (id) => setWorkouts(workouts.filter(w => w.id !== id));
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <Eyebrow color={T.coral}>Physical Systems</Eyebrow>
-          <h2 style={{ fontFamily: "Fraunces, serif", fontSize: 26, color: T.text }}>Fitness</h2>
-        </div>
-        <PrimaryBtn color={T.coral} onClick={() => setShowAdd(true)}><Plus size={16} /> Log entry</PrimaryBtn>
-      </div>
-
-      <div className="grid grid-cols-2 gap-4">
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow>This week's training</Eyebrow>
-          <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 24, color: T.coral }}>{weekMinutes} min</div>
-        </Panel>
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow>Latest weight</Eyebrow>
-          <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 24, color: T.text }}>
-            {latestWeight != null ? `${latestWeight} kg` : "0 kg"}
-          </div>
-        </Panel>
-      </div>
-
-      <WeeklyTrainingSummary workouts={workouts} />
-
-      <div className="grid md:grid-cols-2 gap-4">
-        <PersonalRecordsPanel workouts={workouts} />
-        <WorkoutCalendar workouts={workouts} />
-      </div>
-
-      <WeightMeasurementTrend weight={weight} />
-
-      <Panel style={{ padding: 0 }}>
-        <div className="px-4 py-3" style={{ borderBottom: `1px solid ${T.line}` }}>
-          <Eyebrow>Workout log</Eyebrow>
-        </div>
-        {workouts.map(w => (
-          <div key={w.id} className="flex items-center justify-between px-4 py-3" style={{ borderBottom: `1px solid ${T.line}` }}>
-            <div className="flex items-center gap-3">
-              <Dumbbell size={16} color={T.coral} />
-              <div>
-                <div className="flex items-center gap-2">
-                  <span style={{ color: T.text, fontSize: 14 }}>{w.type}</span>
-                  <span className="text-xs px-1.5 py-0.5 rounded-full" style={{ background: sourceColor(w.source || "Manual") + "22", color: sourceColor(w.source || "Manual") }}>{w.source || "Manual"}</span>
-                </div>
-                <div style={{ color: T.muted, fontSize: 12 }}>
-                  {fmtDate(w.date)} · {w.duration} min · {w.calories} kcal
-                  {(w.exercises || []).length > 0 && ` · ${w.exercises.length} exercise${w.exercises.length === 1 ? "" : "s"}`}
-                </div>
-              </div>
-            </div>
-            <IconBtn title="Delete workout" danger onClick={() => removeWorkout(w.id)}><Trash2 size={14} /></IconBtn>
-          </div>
-        ))}
-        {workouts.length === 0 && <div className="text-center py-10" style={{ color: T.muted }}>No workouts logged yet.</div>}
-      </Panel>
-
-      {showAdd && (
-        <Modal title="Log fitness entry" onClose={() => setShowAdd(false)}>
-          <div className="space-y-3" style={{ maxHeight: "65vh", overflowY: "auto" }}>
-            <div className="flex gap-2">
-              {["workout", "weight"].map(tp => (
-                <button key={tp} onClick={() => setAddType(tp)}
-                  className="flex-1 py-2 rounded-lg text-sm font-semibold capitalize"
-                  style={{ background: addType === tp ? T.coral : T.surface2, color: addType === tp ? "#12141A" : T.muted }}>
-                  {tp === "weight" ? "Weight & measurements" : tp}
-                </button>
-              ))}
-            </div>
-            {addType === "workout" ? (
-              <>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <Eyebrow>Type</Eyebrow>
-                    <Select value={wType} onChange={e => setWType(e.target.value)}>
-                      {["Run", "Strength", "Cycling", "Swim", "Yoga", "Sports", "Other"].map(c => <option key={c}>{c}</option>)}
-                    </Select>
-                  </div>
-                  <div>
-                    <Eyebrow>Source</Eyebrow>
-                    <Select value={source} onChange={e => setSource(e.target.value)}>
-                      {WORKOUT_SOURCES.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
-                    </Select>
-                  </div>
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <Eyebrow>Duration (min)</Eyebrow>
-                    <Input type="number" value={duration} onChange={e => setDuration(e.target.value)} />
-                  </div>
-                  <div>
-                    <Eyebrow>Calories</Eyebrow>
-                    <Input type="number" value={calories} onChange={e => setCalories(e.target.value)} />
-                  </div>
-                </div>
-                <div>
-                  <Eyebrow icon={Trophy}>Exercises (optional — feeds Personal Records)</Eyebrow>
-                  <div className="space-y-1.5 mb-2">
-                    {exercises.map((ex, i) => (
-                      <ExerciseSetRow key={i} ex={ex} onChange={(v) => updateExerciseRow(i, v)} onRemove={() => removeExerciseRow(i)} />
-                    ))}
-                  </div>
-                  <button onClick={addExerciseRow} className="text-xs font-semibold flex items-center gap-1" style={{ color: T.gold }}>
-                    <Plus size={13} /> Add exercise set
-                  </button>
-                </div>
-              </>
-            ) : (
-              <>
-                <div>
-                  <Eyebrow>Weight (kg)</Eyebrow>
-                  <Input type="number" step="0.1" value={wVal} onChange={e => setWVal(e.target.value)} />
-                </div>
-                <div>
-                  <Eyebrow icon={Ruler}>Body measurements (cm, optional)</Eyebrow>
-                  <div className="grid grid-cols-2 gap-2">
-                    <Input type="number" step="0.1" value={waist} onChange={e => setWaist(e.target.value)} placeholder="Waist" />
-                    <Input type="number" step="0.1" value={chest} onChange={e => setChest(e.target.value)} placeholder="Chest" />
-                    <Input type="number" step="0.1" value={arms} onChange={e => setArms(e.target.value)} placeholder="Arms" />
-                    <Input type="number" step="0.1" value={hips} onChange={e => setHips(e.target.value)} placeholder="Hips" />
-                  </div>
-                </div>
-              </>
-            )}
-            <PrimaryBtn color={T.coral} onClick={addEntry} style={{ width: "100%", justifyContent: "center" }}>Save</PrimaryBtn>
-          </div>
-        </Modal>
-      )}
-    </div>
-  );
-}
-
-/* ================= TASKS module (Eisenhower matrix) ================= */
+/* ================= UNIFIED NUTRITION Module (Water + Food Macros) ================= */
 
 const QUADRANTS = [
   { id: "urgent-important", label: "Do first", sub: "Urgent & important", color: T.coral },
@@ -2300,27 +906,6 @@ const RECURRENCE_LABEL = { none: "One-time", daily: "Daily", weekly: "Weekly" };
 // Dashboard widgets are stored as an ordered id list so they can be
 // drag-reordered; new widgets shipped later get appended automatically
 // for anyone with an existing saved order (see reconcileWidgetOrder).
-const WIDGET_DEFS = [
-  { id: "score", label: "Life Score" },
-  { id: "focus", label: "Today's Focus" },
-  { id: "schedule", label: "Schedule" },
-  { id: "tasks", label: "Tasks" },
-  { id: "habits", label: "Habits" },
-  { id: "vitals", label: "Vitals" },
-  { id: "finance", label: "Finance" },
-  { id: "goals", label: "Goal Progress" },
-  { id: "weeklyTrend", label: "Weekly Trend" },
-  { id: "streakCalendar", label: "Streak Calendar" },
-  { id: "calendarView", label: "Calendar View" },
-  { id: "achievements", label: "Achievements" },
-];
-const DEFAULT_DASHBOARD_ORDER = WIDGET_DEFS.map(w => w.id);
-function reconcileWidgetOrder(order) {
-  const known = order.filter(id => WIDGET_DEFS.some(w => w.id === id));
-  const missing = WIDGET_DEFS.map(w => w.id).filter(id => !known.includes(id));
-  return [...known, ...missing];
-}
-
 function shiftDateStr(dateStr, days) {
   const d = new Date(dateStr + "T00:00:00");
   d.setDate(d.getDate() + days);
@@ -2571,7 +1156,7 @@ function TaskDetailDrawer({ task, onClose, onUpdate, onDelete }) {
   );
 }
 
-function TasksModule({ tasks, setTasks }) {
+function TasksModule_OLD({ tasks, setTasks }) {
   const [showAdd, setShowAdd] = useState(false);
   const [quickText, setQuickText] = useState("");
   const [text, setText] = useState("");
@@ -2844,1109 +1429,6 @@ function TasksModule({ tasks, setTasks }) {
 
 const MOODS = ["😞", "😕", "😐", "🙂", "😄"];
 
-function JournalModule({ journal, setJournal }) {
-  const [showAdd, setShowAdd] = useState(false);
-  const [mood, setMood] = useState(3);
-  const [text, setText] = useState("");
-
-  const todayEntry = journal.find(j => j.date === todayStr());
-
-  // FIX: seed mood/text from the existing entry (if any) instead of always
-  // resetting to defaults — previously this silently discarded the day's
-  // entry whenever "Edit today" was opened and saved without retyping.
-  const openModal = () => {
-    if (todayEntry) {
-      setMood(todayEntry.mood);
-      setText(todayEntry.text);
-    } else {
-      setMood(3);
-      setText("");
-    }
-    setShowAdd(true);
-  };
-
-  const addEntry = () => {
-    if (!text.trim()) return;
-    setJournal([{ id: uid(), date: todayStr(), mood, text: text.trim() }, ...journal.filter(j => j.date !== todayStr())]);
-    setText(""); setMood(3); setShowAdd(false);
-  };
-
-  const remove = (id) => setJournal(journal.filter(j => j.id !== id));
-
-  const avgMood = journal.length ? (journal.reduce((s, j) => s + j.mood, 0) / journal.length) : 2;
-  const moodTrend = useMemo(() =>
-    [...journal].sort((a, b) => a.date.localeCompare(b.date)).slice(-14).map(j => ({ date: fmtDate(j.date), mood: j.mood + 1 })),
-    [journal]);
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <Eyebrow color={T.gold}>Inner Weather</Eyebrow>
-          <h2 style={{ fontFamily: "Fraunces, serif", fontSize: 26, color: T.text }}>Journal</h2>
-        </div>
-        <PrimaryBtn color={T.gold} onClick={openModal}>
-          {todayEntry ? <>Edit today</> : <><Plus size={16} /> New entry</>}
-        </PrimaryBtn>
-      </div>
-
-      <div className="grid md:grid-cols-3 gap-4">
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow>Average mood</Eyebrow>
-          <div style={{ fontSize: 32 }}>{MOODS[Math.round(avgMood)]}</div>
-        </Panel>
-        <Panel style={{ padding: 16 }} className="md:col-span-2">
-          <Eyebrow>Mood trend</Eyebrow>
-          <div style={{ height: 100 }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={moodTrend}>
-                <XAxis dataKey="date" stroke={T.muted} fontSize={10} tickLine={false} axisLine={false} />
-                <YAxis domain={[1, 5]} hide />
-                <Tooltip contentStyle={{ background: T.surface2, border: `1px solid ${T.line}`, borderRadius: 8, color: T.text }} />
-                <Line type="monotone" dataKey="mood" stroke={T.gold} strokeWidth={2} dot={{ r: 3 }} />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
-        </Panel>
-      </div>
-
-      <div className="space-y-3">
-        {journal.map(j => (
-          <Panel key={j.id} style={{ padding: 16 }}>
-            <div className="flex items-start justify-between">
-              <div className="flex items-center gap-3">
-                <span style={{ fontSize: 22 }}>{MOODS[j.mood]}</span>
-                <div>
-                  <div style={{ color: T.text, fontSize: 14 }}>{fmtDate(j.date)}</div>
-                </div>
-              </div>
-              <IconBtn title="Delete entry" danger onClick={() => remove(j.id)}><Trash2 size={14} /></IconBtn>
-            </div>
-            <p style={{ color: T.muted, fontSize: 14, marginTop: 8, lineHeight: 1.6 }}>{j.text}</p>
-          </Panel>
-        ))}
-        {journal.length === 0 && <div className="text-center py-10" style={{ color: T.muted }}>No entries yet — write your first one.</div>}
-      </div>
-
-      {showAdd && (
-        <Modal title={todayEntry ? "Edit today's entry" : "New journal entry"} onClose={() => setShowAdd(false)}>
-          <div className="space-y-3">
-            <div>
-              <Eyebrow>Mood</Eyebrow>
-              <div className="flex gap-2">
-                {MOODS.map((m, i) => (
-                  <button key={i} aria-label={`Mood ${i + 1} of 5`} onClick={() => setMood(i)}
-                    className="flex-1 py-2 rounded-lg text-xl"
-                    style={{ background: mood === i ? T.gold + "33" : T.surface2, border: mood === i ? `1px solid ${T.gold}` : `1px solid ${T.line}` }}>
-                    {m}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div>
-              <Eyebrow>What's on your mind?</Eyebrow>
-              <textarea
-                autoFocus value={text} onChange={e => setText(e.target.value)} rows={5}
-                className="w-full px-3 py-2 rounded-lg text-sm outline-none resize-none"
-                style={{ background: T.surface2, border: `1px solid ${T.line}`, color: T.text, fontFamily: "Inter, sans-serif" }}
-                placeholder="How did today go?"
-              />
-            </div>
-            <PrimaryBtn color={T.gold} onClick={addEntry} style={{ width: "100%", justifyContent: "center" }}>Save entry</PrimaryBtn>
-          </div>
-        </Modal>
-      )}
-    </div>
-  );
-}
-
-/* ================= INTEGRATIONS (Strava / Hevy) ================= */
-
-function parseWorkoutCSV(csvText, source) {
-  const lines = csvText.split(/\r?\n/).filter(l => l.trim().length);
-  if (lines.length < 2) return [];
-  const splitRow = (row) => row.match(/(".*?"|[^,]+)(?=,|$)/g)?.map(c => c.replace(/^"|"$/g, "").trim()) || [];
-  const header = splitRow(lines[0]).map(h => h.toLowerCase());
-
-  const findCol = (keywords) => header.findIndex(h => keywords.some(k => h.includes(k)));
-  const dateIdx = findCol(["date", "start_time", "create_time", "start time"]);
-  const typeIdx = findCol(["type", "activity", "workout", "title", "name", "exercise"]);
-  const durationIdx = findCol(["duration", "elapsed", "time"]);
-  const calIdx = findCol(["calorie", "kcal", "energy"]);
-
-  const out = [];
-  for (let i = 1; i < lines.length; i++) {
-    const cols = splitRow(lines[i]);
-    if (!cols.length) continue;
-    const rawDate = dateIdx >= 0 ? cols[dateIdx] : "";
-    const parsedDate = rawDate ? new Date(rawDate) : null;
-    const date = parsedDate && !isNaN(parsedDate) ? parsedDate.toISOString().slice(0, 10) : todayStr();
-    const type = (typeIdx >= 0 ? cols[typeIdx] : source) || source;
-    let durationRaw = durationIdx >= 0 ? parseFloat(cols[durationIdx]) : 0;
-    let duration = durationRaw > 0 ? (durationRaw > 600 ? Math.round(durationRaw / 60) : Math.round(durationRaw)) : 0;
-    const calories = calIdx >= 0 ? Math.round(parseFloat(cols[calIdx]) || 0) : 0;
-    if (duration > 0) out.push({ id: uid(), date, type, duration, calories });
-  }
-  return out;
-}
-
-function IntegrationCard({ name, color, description, connected, onToggle, onFile, accept, importHint }) {
-  return (
-    <Panel style={{ padding: 18 }}>
-      <div className="flex items-start justify-between">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg flex items-center justify-center font-bold" style={{ background: color + "22", color }}>
-            {name[0]}
-          </div>
-          <div>
-            <div style={{ color: T.text, fontFamily: "Fraunces, serif", fontSize: 17 }}>{name}</div>
-            <div style={{ color: T.muted, fontSize: 12 }}>{description}</div>
-          </div>
-        </div>
-        <span
-          className="text-xs font-semibold px-2 py-1 rounded-full"
-          style={{ background: connected ? T.teal + "22" : T.surface2, color: connected ? T.teal : T.muted }}
-        >
-          {connected ? "Connected" : "Not connected"}
-        </span>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2 mt-4">
-        <PrimaryBtn color={connected ? T.surface2 : color} style={connected ? { color: T.text, border: `1px solid ${T.line}` } : {}} onClick={onToggle}>
-          {connected ? "Disconnect" : `Connect ${name}`}
-        </PrimaryBtn>
-        <label
-          className="px-4 py-2 rounded-xl font-semibold text-sm inline-flex items-center gap-2 cursor-pointer"
-          style={{ background: T.surface2, color: T.text, border: `1px solid ${T.line}`, fontFamily: "Inter, sans-serif" }}
-        >
-          <Upload size={16} /> Import CSV
-          <input type="file" accept={accept} onChange={onFile} style={{ display: "none" }} />
-        </label>
-      </div>
-      <p style={{ color: T.muted, fontSize: 11.5, marginTop: 10, lineHeight: 1.5 }}>{importHint}</p>
-    </Panel>
-  );
-}
-
-function IntegrationsPanel({ integrations, setIntegrations, workouts, setWorkouts }) {
-  const [status, setStatus] = useState({ strava: "", hevy: "", samsungHealth: "" });
-
-  const toggleConnection = (key) => {
-    setIntegrations({ ...integrations, [key]: { connected: !integrations[key]?.connected } });
-  };
-
-  const handleImport = (key, source) => (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const imported = parseWorkoutCSV(reader.result, source);
-      if (imported.length === 0) {
-        setStatus(s => ({ ...s, [key]: "No workouts found in that file — check it's an activity export CSV." }));
-        return;
-      }
-      setWorkouts([...imported, ...workouts]);
-      setStatus(s => ({ ...s, [key]: `Imported ${imported.length} workout${imported.length === 1 ? "" : "s"} from ${source}.` }));
-    };
-    reader.readAsText(file);
-    e.target.value = "";
-  };
-
-  return (
-    <div className="space-y-3">
-      <p style={{ color: T.muted, fontSize: 12.5, lineHeight: 1.6 }}>
-        LifeOS runs entirely in your browser with no backend, so live account sync (OAuth) isn't available yet —
-        "Connect" just marks the integration active here. What works today is CSV import: export your activity
-        history from Strava or Hevy and drop the file in below to pull it straight into your Fitness log.
-      </p>
-      <IntegrationCard
-        name="Strava" color={T.coral}
-        description="Runs, rides, and other GPS activities"
-        connected={!!integrations.strava?.connected}
-        onToggle={() => toggleConnection("strava")}
-        onFile={handleImport("strava", "Strava")}
-        accept=".csv"
-        importHint="In Strava: Settings → My Account → Download or Delete Your Account → Request Export. Import the activities.csv from the archive."
-      />
-      {status.strava && <div style={{ color: T.teal, fontSize: 12, paddingLeft: 4 }}>{status.strava}</div>}
-
-      <IntegrationCard
-        name="Hevy" color={T.sky}
-        description="Strength training sets, reps, and workouts"
-        connected={!!integrations.hevy?.connected}
-        onToggle={() => toggleConnection("hevy")}
-        onFile={handleImport("hevy", "Hevy")}
-        accept=".csv"
-        importHint="In Hevy: Profile → Settings → Export Data. Import the workout CSV to add your strength sessions here."
-      />
-      {status.hevy && <div style={{ color: T.teal, fontSize: 12, paddingLeft: 4 }}>{status.hevy}</div>}
-
-      <IntegrationCard
-        name="Samsung Health" color={T.violet}
-        description="Steps, sleep, and exercise sessions from Galaxy Watch or phone"
-        connected={!!integrations.samsungHealth?.connected}
-        onToggle={() => toggleConnection("samsungHealth")}
-        onFile={handleImport("samsungHealth", "Samsung Health")}
-        accept=".csv"
-        importHint="In the Samsung Health app: Profile icon → Settings → Download personal data. Unzip the archive and import the exercise CSV (e.g. com.samsung.health.exercise.*.csv) to add sessions here."
-      />
-      {status.samsungHealth && <div style={{ color: T.teal, fontSize: 12, paddingLeft: 4 }}>{status.samsungHealth}</div>}
-    </div>
-  );
-}
-
-function DangerZonePanel({ settingsPassword, setSettingsPassword, onClearAll }) {
-  const [showClear, setShowClear] = useState(false);
-  const [clearPw, setClearPw] = useState("");
-  const [clearError, setClearError] = useState("");
-
-  const [showChangePw, setShowChangePw] = useState(false);
-  const [currentPw, setCurrentPw] = useState("");
-  const [newPw, setNewPw] = useState("");
-  const [confirmPw, setConfirmPw] = useState("");
-  const [changeError, setChangeError] = useState("");
-  const [changeSuccess, setChangeSuccess] = useState(false);
-
-  const submitClear = () => {
-    if (clearPw !== settingsPassword) {
-      setClearError("Incorrect password.");
-      return;
-    }
-    onClearAll();
-  };
-
-  const submitChangePw = () => {
-    setChangeError("");
-    setChangeSuccess(false);
-    if (currentPw !== settingsPassword) {
-      setChangeError("Current password is incorrect.");
-      return;
-    }
-    if (newPw.length < 4) {
-      setChangeError("New password must be at least 4 characters.");
-      return;
-    }
-    if (newPw !== confirmPw) {
-      setChangeError("New passwords don't match.");
-      return;
-    }
-    setSettingsPassword(newPw);
-    setChangeSuccess(true);
-    setCurrentPw("");
-    setNewPw("");
-    setConfirmPw("");
-  };
-
-  return (
-    <Panel style={{ padding: 18, borderColor: T.coral + "44" }}>
-      <div className="flex items-center gap-2 mb-1">
-        <AlertTriangle size={16} color={T.coral} />
-        <Eyebrow color={T.coral}>Danger zone</Eyebrow>
-      </div>
-      <p style={{ color: T.muted, fontSize: 13, marginBottom: 14 }}>
-        Clearing your data permanently erases every habit, goal, transaction, workout, task, and journal entry stored in this browser. This can't be undone — export a backup first if you're not sure.
-      </p>
-      <div className="flex flex-wrap gap-2">
-        <button
-          onClick={() => { setShowClear(true); setClearPw(""); setClearError(""); }}
-          className="px-4 py-2 rounded-xl font-semibold text-sm flex items-center gap-2"
-          style={{ background: T.coral + "18", color: T.coral, border: `1px solid ${T.coral}44` }}
-        >
-          <Trash2 size={16} /> Clear all data
-        </button>
-        <button
-          onClick={() => { setShowChangePw(true); setChangeError(""); setChangeSuccess(false); }}
-          className="px-4 py-2 rounded-xl font-semibold text-sm flex items-center gap-2"
-          style={{ background: T.surface2, color: T.text, border: `1px solid ${T.line}` }}
-        >
-          <Lock size={16} /> Change password
-        </button>
-      </div>
-
-      {showClear && (
-        <Modal title="Clear all data" onClose={() => setShowClear(false)}>
-          <div className="space-y-3">
-            <div className="flex items-start gap-2 p-3 rounded-lg" style={{ background: T.coral + "14" }}>
-              <AlertTriangle size={16} color={T.coral} style={{ flexShrink: 0, marginTop: 1 }} />
-              <span style={{ color: T.text, fontSize: 13 }}>This permanently erases everything in LifeOS on this device. There's no undo.</span>
-            </div>
-            <div>
-              <Eyebrow>Enter password to confirm</Eyebrow>
-              <Input
-                autoFocus
-                type="password"
-                value={clearPw}
-                onChange={(e) => { setClearPw(e.target.value); setClearError(""); }}
-                onKeyDown={(e) => e.key === "Enter" && submitClear()}
-                placeholder="Password"
-              />
-              {clearError && <div style={{ color: T.coral, fontSize: 12.5, marginTop: 6 }}>{clearError}</div>}
-            </div>
-            <PrimaryBtn color={T.coral} onClick={submitClear} style={{ width: "100%", justifyContent: "center" }}>
-              Permanently clear all data
-            </PrimaryBtn>
-          </div>
-        </Modal>
-      )}
-
-      {showChangePw && (
-        <Modal title="Change password" onClose={() => setShowChangePw(false)}>
-          <div className="space-y-3">
-            <div>
-              <Eyebrow>Current password</Eyebrow>
-              <Input type="password" value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} />
-            </div>
-            <div>
-              <Eyebrow>New password</Eyebrow>
-              <Input type="password" value={newPw} onChange={(e) => setNewPw(e.target.value)} />
-            </div>
-            <div>
-              <Eyebrow>Confirm new password</Eyebrow>
-              <Input type="password" value={confirmPw} onChange={(e) => setConfirmPw(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submitChangePw()} />
-            </div>
-            {changeError && <div style={{ color: T.coral, fontSize: 12.5 }}>{changeError}</div>}
-            {changeSuccess && <div style={{ color: T.teal, fontSize: 12.5 }}>Password updated.</div>}
-            <PrimaryBtn onClick={submitChangePw} style={{ width: "100%", justifyContent: "center" }}>Update password</PrimaryBtn>
-          </div>
-        </Modal>
-      )}
-    </Panel>
-  );
-}
-
-/* ================= CALENDAR module (unified timeline) ================= */
-/* Aggregates six existing data sources into one dated feed rather than
-   introducing a parallel data model:
-   - Tasks       → t.dueDate
-   - Habits      → completions{date: true} (per-day, not a stored list)
-   - Workouts    → w.date
-   - Meals       → calorieLog entries' c.date
-   - Bills       → expense transactions' t.date (finance is the closest
-                   existing concept to "bills"; no separate bills tracker
-                   exists yet, so this reads straight off transactions)
-   - Events      → new calendarEvents collection (freeform: date, time, label) */
-
-const CAL_CATEGORIES = [
-  { id: "tasks", label: "Tasks", color: T.sky, icon: ListTodo },
-  { id: "habits", label: "Habits", color: T.brass, icon: Flame },
-  { id: "workouts", label: "Workouts", color: T.coral, icon: Dumbbell },
-  { id: "meals", label: "Meals", color: T.gold, icon: Utensils },
-  { id: "bills", label: "Bills", color: T.teal, icon: Wallet },
-  { id: "events", label: "Events", color: T.violet, icon: Calendar },
-];
-const catMeta = (id) => CAL_CATEGORIES.find(c => c.id === id) || CAL_CATEGORIES[0];
-
-function buildCalendarItems({ tasks, habits, workouts, calorieLog, tx, calendarEvents }) {
-  const items = [];
-
-  tasks.forEach(t => {
-    if (!t.dueDate) return;
-    items.push({ id: `task-${t.id}`, date: t.dueDate, time: t.reminderTime || null, category: "tasks", label: t.text, done: t.done, raw: t });
-  });
-
-  habits.forEach(h => {
-    if (h.archived) return;
-    Object.keys(h.completions || {}).forEach(date => {
-      if (!h.completions[date]) return;
-      items.push({ id: `habit-${h.id}-${date}`, date, time: h.reminderTime || null, category: "habits", label: `${h.icon} ${h.name}`, done: true, raw: h });
-    });
-  });
-
-  workouts.forEach(w => {
-    items.push({ id: `workout-${w.id}`, date: w.date, time: null, category: "workouts", label: `${w.type} · ${w.duration} min`, done: true, raw: w });
-  });
-
-  calorieLog.forEach(c => {
-    items.push({ id: `meal-${c.id}`, date: c.date, time: c.time || null, category: "meals", label: `${c.name} · ${c.calories} kcal`, done: true, raw: c });
-  });
-
-  tx.forEach(t => {
-    if (t.type !== "expense") return;
-    items.push({ id: `bill-${t.id}`, date: t.date, time: null, category: "bills", label: `${t.note || t.category} · ${fmtMoney(t.amount)}`, done: true, raw: t });
-  });
-
-  calendarEvents.forEach(e => {
-    items.push({ id: `event-${e.id}`, date: e.date, time: e.time || null, category: "events", label: e.label, done: false, raw: e });
-  });
-
-  return items;
-}
-
-function AddEventModal({ defaultDate, onClose, onAdd }) {
-  const [date, setDate] = useState(defaultDate);
-  const [time, setTime] = useState("");
-  const [label, setLabel] = useState("");
-
-  const submit = () => {
-    if (!label.trim()) return;
-    onAdd({ date, time, label: label.trim() });
-    onClose();
-  };
-
-  return (
-    <Modal title="Add event" onClose={onClose}>
-      <div className="space-y-3">
-        <div>
-          <Eyebrow>What's the event?</Eyebrow>
-          <Input autoFocus value={label} onChange={e => setLabel(e.target.value)} placeholder="e.g. Dentist appointment" onKeyDown={e => e.key === "Enter" && submit()} />
-        </div>
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <Eyebrow>Date</Eyebrow>
-            <Input type="date" value={date} onChange={e => setDate(e.target.value)} />
-          </div>
-          <div>
-            <Eyebrow>Time (optional)</Eyebrow>
-            <Input type="time" value={time} onChange={e => setTime(e.target.value)} />
-          </div>
-        </div>
-        <PrimaryBtn color={T.violet} onClick={submit} style={{ width: "100%", justifyContent: "center" }}>Add event</PrimaryBtn>
-      </div>
-    </Modal>
-  );
-}
-
-function CalendarItemRow({ item, onToggleTask, onRemoveEvent }) {
-  const meta = catMeta(item.category);
-  const Icon = meta.icon;
-  return (
-    <div className="flex items-center gap-2.5 text-sm">
-      {item.category === "tasks" ? (
-        <button onClick={() => onToggleTask(item.raw.id)}>
-          {item.done ? <CheckCircle2 size={16} color={meta.color} /> : <Circle size={16} color={T.line} />}
-        </button>
-      ) : (
-        <Icon size={14} color={meta.color} style={{ flexShrink: 0 }} />
-      )}
-      {item.time && <span style={{ fontFamily: "JetBrains Mono, monospace", color: T.muted, fontSize: 11, width: 46, flexShrink: 0 }}>{fmtTime12(item.time)}</span>}
-      <span style={{ color: item.done && item.category === "tasks" ? T.muted : T.text, textDecoration: item.done && item.category === "tasks" ? "line-through" : "none", flex: 1 }}>
-        {item.label}
-      </span>
-      <span className="text-xs px-1.5 py-0.5 rounded-full" style={{ background: meta.color + "18", color: meta.color, flexShrink: 0 }}>{meta.label}</span>
-      {item.category === "events" && (
-        <IconBtn title="Remove event" danger onClick={() => onRemoveEvent(item.raw.id)}><Trash2 size={13} /></IconBtn>
-      )}
-    </div>
-  );
-}
-
-function UpcomingTimeline({ items, onToggleTask, onRemoveEvent }) {
-  const end = shiftDate(todayStr(), 14);
-  const upcoming = useMemo(() =>
-    items
-      .filter(i => i.date >= todayStr() && i.date <= end && !(i.category === "tasks" && i.done))
-      .sort((a, b) => a.date === b.date ? (a.time || "99:99").localeCompare(b.time || "99:99") : a.date.localeCompare(b.date))
-      .slice(0, 20),
-    [items]
-  );
-
-  const grouped = useMemo(() => {
-    const map = {};
-    upcoming.forEach(i => { (map[i.date] = map[i.date] || []).push(i); });
-    return Object.entries(map);
-  }, [upcoming]);
-
-  return (
-    <Panel style={{ padding: 16 }}>
-      <Eyebrow icon={Calendar} color={T.sky}>Upcoming (next 14 days)</Eyebrow>
-      {grouped.length === 0 ? (
-        <div style={{ color: T.muted, fontSize: 12.5, marginTop: 6 }}>Nothing coming up in the next two weeks.</div>
-      ) : (
-        <div className="space-y-3 mt-2">
-          {grouped.map(([date, dayItems]) => (
-            <div key={date}>
-              <div style={{ color: T.muted, fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
-                {date === todayStr() ? "Today" : fmtDate(date)}
-              </div>
-              <div className="space-y-1.5">
-                {dayItems.map(i => <CalendarItemRow key={i.id} item={i} onToggleTask={onToggleTask} onRemoveEvent={onRemoveEvent} />)}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </Panel>
-  );
-}
-
-function CalendarModule({ tasks, setTasks, habits, workouts, calorieLog, tx, calendarEvents, setCalendarEvents }) {
-  const [monthOffset, setMonthOffset] = useState(0);
-  const [selectedDay, setSelectedDay] = useState(todayStr());
-  const [activeCats, setActiveCats] = useState(CAL_CATEGORIES.map(c => c.id));
-  const [showAddEvent, setShowAddEvent] = useState(false);
-
-  const allItems = useMemo(
-    () => buildCalendarItems({ tasks, habits, workouts, calorieLog, tx, calendarEvents }),
-    [tasks, habits, workouts, calorieLog, tx, calendarEvents]
-  );
-  const visibleItems = useMemo(() => allItems.filter(i => activeCats.includes(i.category)), [allItems, activeCats]);
-
-  const base = new Date();
-  base.setDate(1);
-  base.setMonth(base.getMonth() + monthOffset);
-  const year = base.getFullYear(), month = base.getMonth();
-  const firstDow = new Date(year, month, 1).getDay();
-  const daysInMonth = new Date(year, month + 1, 0).getDate();
-  const cells = [...Array(firstDow).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
-  const dateStr = (day) => `${year}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-
-  const itemsByDate = useMemo(() => {
-    const map = {};
-    visibleItems.forEach(i => { (map[i.date] = map[i.date] || []).push(i); });
-    return map;
-  }, [visibleItems]);
-
-  const selectedItems = useMemo(() =>
-    (itemsByDate[selectedDay] || []).slice().sort((a, b) => (a.time || "99:99").localeCompare(b.time || "99:99")),
-    [itemsByDate, selectedDay]
-  );
-
-  const toggleCat = (id) => setActiveCats(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
-  const toggleTaskDone = (taskId) => setTasks(tasks.map(t => t.id === taskId ? { ...t, done: !t.done } : t));
-  const addEvent = (entry) => setCalendarEvents([...calendarEvents, { id: uid(), ...entry }]);
-  const removeEvent = (id) => setCalendarEvents(calendarEvents.filter(e => e.id !== id));
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between flex-wrap gap-3">
-        <div>
-          <Eyebrow color={T.violet}>Unified Timeline</Eyebrow>
-          <h2 style={{ fontFamily: "Fraunces, serif", fontSize: 26, color: T.text }}>Calendar</h2>
-        </div>
-        <PrimaryBtn color={T.violet} onClick={() => setShowAddEvent(true)}><Plus size={16} /> Add event</PrimaryBtn>
-      </div>
-
-      <div className="flex flex-wrap gap-2">
-        {CAL_CATEGORIES.map(c => {
-          const active = activeCats.includes(c.id);
-          const Icon = c.icon;
-          return (
-            <button key={c.id} onClick={() => toggleCat(c.id)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold"
-              style={{ background: active ? c.color + "1f" : T.surface2, color: active ? c.color : T.muted, border: `1px solid ${active ? c.color : T.line}` }}>
-              <Icon size={12} /> {c.label}
-            </button>
-          );
-        })}
-      </div>
-
-      <div className="grid lg:grid-cols-3 gap-4">
-        <Panel style={{ padding: 16 }} className="lg:col-span-2">
-          <div className="flex items-center justify-between mb-2">
-            <IconBtn title="Previous month" onClick={() => setMonthOffset(m => m - 1)}><ChevronLeft size={18} /></IconBtn>
-            <div className="flex items-center gap-2">
-              <div className="text-sm font-semibold" style={{ color: T.text }}>{base.toLocaleDateString(undefined, { month: "long", year: "numeric" })}</div>
-              {monthOffset !== 0 && (
-                <button onClick={() => { setMonthOffset(0); setSelectedDay(todayStr()); }} className="text-xs font-semibold px-2 py-0.5 rounded-full" style={{ color: T.sky, background: T.sky + "1a" }}>
-                  Today
-                </button>
-              )}
-            </div>
-            <IconBtn title="Next month" onClick={() => setMonthOffset(m => m + 1)}><ChevronRight size={18} /></IconBtn>
-          </div>
-          <div className="grid grid-cols-7 gap-1 text-center mb-1">
-            {["S", "M", "T", "W", "T", "F", "S"].map((d, i) => <div key={i} style={{ color: T.muted, fontSize: 10 }}>{d}</div>)}
-          </div>
-          <div className="grid grid-cols-7 gap-1">
-            {cells.map((day, i) => {
-              if (!day) return <div key={i} />;
-              const ds = dateStr(day);
-              const isToday = ds === todayStr();
-              const isSelected = ds === selectedDay;
-              const cats = [...new Set((itemsByDate[ds] || []).map(it => it.category))];
-              return (
-                <button
-                  key={i} onClick={() => setSelectedDay(ds)}
-                  className="flex flex-col items-center justify-center rounded-lg"
-                  style={{
-                    aspectRatio: "1",
-                    background: isSelected ? T.violet + "22" : isToday ? T.brass + "14" : T.surface2,
-                    border: isSelected ? `1px solid ${T.violet}` : isToday ? `1px solid ${T.brass}` : "1px solid transparent",
-                  }}
-                >
-                  <span style={{ fontSize: 11, color: isToday ? T.brass : T.text }}>{day}</span>
-                  <div className="flex gap-0.5 mt-0.5 flex-wrap justify-center" style={{ maxWidth: 24 }}>
-                    {cats.slice(0, 4).map(c => <span key={c} style={{ width: 4, height: 4, borderRadius: 999, background: catMeta(c).color }} />)}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </Panel>
-
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow color={T.violet}>{selectedDay === todayStr() ? "Today" : fmtDate(selectedDay)}</Eyebrow>
-          {selectedItems.length === 0 ? (
-            <div style={{ color: T.muted, fontSize: 12.5, marginTop: 6 }}>Nothing on this day.</div>
-          ) : (
-            <div className="space-y-2 mt-2">
-              {selectedItems.map(i => <CalendarItemRow key={i.id} item={i} onToggleTask={toggleTaskDone} onRemoveEvent={removeEvent} />)}
-            </div>
-          )}
-          <button onClick={() => setShowAddEvent(true)} className="mt-3 text-xs font-semibold flex items-center gap-1" style={{ color: T.violet }}>
-            <Plus size={13} /> Add event on this day
-          </button>
-        </Panel>
-      </div>
-
-      <UpcomingTimeline items={visibleItems} onToggleTask={toggleTaskDone} onRemoveEvent={removeEvent} />
-
-      {showAddEvent && (
-        <AddEventModal defaultDate={selectedDay} onClose={() => setShowAddEvent(false)} onAdd={addEvent} />
-      )}
-    </div>
-  );
-}
-
-/* ================= LEARNING module ================= */
-
-const LEARNING_TYPES = [
-  { id: "Course", label: "Course", icon: PlayCircle, color: T.sky },
-  { id: "Book", label: "Book", icon: BookOpen, color: T.gold },
-  { id: "Certification", label: "Certification", icon: GraduationCap, color: T.violet },
-];
-const learningTypeMeta = (id) => LEARNING_TYPES.find(t => t.id === id) || LEARNING_TYPES[0];
-
-const LEARNING_STATUS = [
-  { id: "not_started", label: "Not started", color: T.muted },
-  { id: "in_progress", label: "In progress", color: T.sky },
-  { id: "completed", label: "Completed", color: T.teal },
-];
-const learningStatusMeta = (id) => LEARNING_STATUS.find(s => s.id === id) || LEARNING_STATUS[0];
-
-function computeStudyStreak(items) {
-  const dates = new Set();
-  items.forEach(it => (it.sessions || []).forEach(s => dates.add(s.date)));
-  let streak = 0, d = new Date();
-  while (true) {
-    const ds = d.toISOString().slice(0, 10);
-    if (dates.has(ds)) { streak++; d.setDate(d.getDate() - 1); } else break;
-  }
-  return streak;
-}
-
-function weeklyStudyMinutes(items) {
-  const week = daysAgoArr(7);
-  return week.map(d => {
-    let minutes = 0;
-    items.forEach(it => (it.sessions || []).forEach(s => { if (s.date === d) minutes += s.minutes; }));
-    return { date: fmtDate(d), minutes };
-  });
-}
-
-function hoursLoggedFor(item) {
-  return Math.round(((item.sessions || []).reduce((s, x) => s + x.minutes, 0) / 60) * 10) / 10;
-}
-
-function LearningStatsRow({ items }) {
-  const completed = items.filter(i => i.status === "completed").length;
-  const week = daysAgoArr(7);
-  const weekMinutes = items.reduce((sum, it) => sum + (it.sessions || []).filter(s => week.includes(s.date)).reduce((s, x) => s + x.minutes, 0), 0);
-  const streak = computeStudyStreak(items);
-
-  return (
-    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-      <Panel style={{ padding: 16 }}>
-        <Eyebrow>Total items</Eyebrow>
-        <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 22, color: T.text }}>{items.length}</div>
-      </Panel>
-      <Panel style={{ padding: 16 }}>
-        <Eyebrow color={T.teal}>Completed</Eyebrow>
-        <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 22, color: T.teal }}>{completed}</div>
-      </Panel>
-      <Panel style={{ padding: 16 }}>
-        <Eyebrow color={T.sky}>This week</Eyebrow>
-        <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 22, color: T.sky }}>{Math.round(weekMinutes / 60 * 10) / 10}h</div>
-      </Panel>
-      <Panel style={{ padding: 16 }}>
-        <Eyebrow color={T.brass}>Study streak</Eyebrow>
-        <div className="flex items-center gap-1.5" style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 22, color: T.brass }}>
-          <Flame size={18} /> {streak}
-        </div>
-      </Panel>
-    </div>
-  );
-}
-
-function WeeklyStudyChart({ items }) {
-  const data = useMemo(() => weeklyStudyMinutes(items), [items]);
-  return (
-    <Panel style={{ padding: 16 }}>
-      <Eyebrow color={T.violet}>Weekly Study Time</Eyebrow>
-      <div style={{ height: 140 }}>
-        <ResponsiveContainer width="100%" height="100%">
-          <BarChart data={data}>
-            <CartesianGrid stroke={T.line} strokeDasharray="3 3" vertical={false} />
-            <XAxis dataKey="date" stroke={T.muted} fontSize={10} tickLine={false} axisLine={false} />
-            <YAxis stroke={T.muted} fontSize={10} tickLine={false} axisLine={false} />
-            <Tooltip contentStyle={{ background: T.surface2, border: `1px solid ${T.line}`, borderRadius: 8, color: T.text }} formatter={(v) => [`${v} min`, "Studied"]} />
-            <Bar dataKey="minutes" radius={[4, 4, 0, 0]} fill={T.violet} />
-          </BarChart>
-        </ResponsiveContainer>
-      </div>
-    </Panel>
-  );
-}
-
-function LogSessionModal({ item, onClose, onLog }) {
-  const [date, setDate] = useState(todayStr());
-  const [minutes, setMinutes] = useState("");
-  const [note, setNote] = useState("");
-
-  const submit = () => {
-    const m = parseInt(minutes, 10);
-    if (!m) return;
-    onLog({ id: uid(), date, minutes: m, note: note.trim() });
-    onClose();
-  };
-
-  return (
-    <Modal title={`Log study session — ${item.title}`} onClose={onClose}>
-      <div className="space-y-3">
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <Eyebrow>Date</Eyebrow>
-            <Input type="date" value={date} onChange={e => setDate(e.target.value)} />
-          </div>
-          <div>
-            <Eyebrow>Minutes</Eyebrow>
-            <Input type="number" autoFocus value={minutes} onChange={e => setMinutes(e.target.value)} placeholder="e.g. 45" onKeyDown={e => e.key === "Enter" && submit()} />
-          </div>
-        </div>
-        <div>
-          <Eyebrow>Note (optional)</Eyebrow>
-          <Input value={note} onChange={e => setNote(e.target.value)} placeholder="What did you cover?" />
-        </div>
-        <PrimaryBtn color={learningTypeMeta(item.type).color} onClick={submit} style={{ width: "100%", justifyContent: "center" }}>Log session</PrimaryBtn>
-      </div>
-    </Modal>
-  );
-}
-
-function LearningItemCard({ item, onUpdate, onDelete, onLogSession }) {
-  const [showLog, setShowLog] = useState(false);
-  const [showSessions, setShowSessions] = useState(false);
-  const typeMeta = learningTypeMeta(item.type);
-  const statusMeta = learningStatusMeta(item.status);
-  const TypeIcon = typeMeta.icon;
-  const grad = GRAD[typeMeta.color] || [typeMeta.color, typeMeta.color];
-
-  const hours = hoursLoggedFor(item);
-  const autoProgress = item.totalHours > 0 ? Math.min(100, Math.round((hours / item.totalHours) * 100)) : null;
-  const progress = autoProgress != null ? autoProgress : item.progress;
-
-  const expiry = item.type === "Certification" && item.expiryDate ? goalCountdown(item.expiryDate) : null;
-  const target = item.targetDate ? goalCountdown(item.targetDate) : null;
-  const sessions = (item.sessions || []).slice().sort((a, b) => b.date.localeCompare(a.date));
-
-  const setStatus = (status) => {
-    const updates = { status };
-    if (status === "completed" && !item.completedAt) updates.completedAt = todayStr();
-    if (status === "in_progress" && !item.startedAt) updates.startedAt = todayStr();
-    onUpdate(updates);
-  };
-
-  return (
-    <Panel style={{ padding: 18 }}>
-      <div className="flex items-start justify-between">
-        <div className="flex items-start gap-3">
-          <div className="w-9 h-9 rounded-lg flex items-center justify-center flex-shrink-0" style={{ background: typeMeta.color + "1f" }}>
-            <TypeIcon size={17} color={typeMeta.color} />
-          </div>
-          <div>
-            <div className="flex items-center gap-2 mb-0.5 flex-wrap">
-              <span className="text-xs font-semibold uppercase tracking-widest" style={{ color: typeMeta.color }}>{item.type}</span>
-              <span className="text-xs font-semibold px-1.5 py-0.5 rounded-full" style={{ background: statusMeta.color + "22", color: statusMeta.color }}>{statusMeta.label}</span>
-            </div>
-            <div style={{ fontFamily: "Fraunces, serif", fontSize: 17, color: T.text }}>{item.title}</div>
-            {item.provider && <div style={{ color: T.muted, fontSize: 12 }}>{item.provider}</div>}
-          </div>
-        </div>
-        <IconBtn title="Delete" danger onClick={onDelete}><Trash2 size={15} /></IconBtn>
-      </div>
-
-      <div className="flex items-center gap-3 mt-2 flex-wrap">
-        {target && item.status !== "completed" && (
-          <span className="flex items-center gap-1 text-xs" style={{ color: target.color }}><Hourglass size={11} /> {target.text}</span>
-        )}
-        {expiry && (
-          <span className="flex items-center gap-1 text-xs" style={{ color: expiry.color }}><AlertTriangle size={11} /> Expires: {expiry.text}</span>
-        )}
-        {item.totalHours > 0 && (
-          <span className="text-xs" style={{ color: T.muted }}>{hours}h / {item.totalHours}h logged</span>
-        )}
-      </div>
-
-      <div className="mt-3">
-        <div className="h-2 rounded-full overflow-hidden" style={{ background: T.surface2 }}>
-          <div style={{ width: `${progress}%`, height: "100%", background: `linear-gradient(90deg, ${grad[0]}, ${grad[1]})`, transition: "width .4s" }} />
-        </div>
-        <div className="flex items-center justify-between mt-1">
-          <div className="text-xs font-mono" style={{ color: T.muted }}>{progress}%</div>
-          {autoProgress == null && (
-            <input type="range" min="0" max="100" value={item.progress} onChange={e => onUpdate({ progress: +e.target.value })} style={{ width: 120 }} />
-          )}
-        </div>
-      </div>
-
-      <div className="flex flex-wrap gap-1.5 mt-3">
-        {LEARNING_STATUS.map(s => (
-          <button key={s.id} onClick={() => setStatus(s.id)}
-            className="text-xs px-2 py-1 rounded-full font-semibold"
-            style={{ background: item.status === s.id ? s.color + "22" : T.surface2, color: item.status === s.id ? s.color : T.muted, border: `1px solid ${item.status === s.id ? s.color : T.line}` }}>
-            {s.label}
-          </button>
-        ))}
-      </div>
-
-      <div className="flex items-center gap-2 mt-3">
-        <PrimaryBtn color={typeMeta.color} onClick={() => setShowLog(true)} style={{ padding: "8px 14px", fontSize: 13 }}>
-          <Plus size={14} /> Log session
-        </PrimaryBtn>
-        {sessions.length > 0 && (
-          <button onClick={() => setShowSessions(s => !s)} className="text-xs font-semibold" style={{ color: T.muted }}>
-            {showSessions ? "Hide" : "Show"} history ({sessions.length})
-          </button>
-        )}
-      </div>
-
-      {showSessions && (
-        <div className="mt-3 pt-3 space-y-1.5" style={{ borderTop: `1px solid ${T.line}` }}>
-          {sessions.slice(0, 8).map(s => (
-            <div key={s.id} className="flex items-center justify-between text-xs">
-              <span style={{ color: T.muted }}>{fmtDate(s.date)}</span>
-              <span style={{ color: T.text, flex: 1, marginLeft: 10 }}>{s.note || "—"}</span>
-              <span style={{ fontFamily: "JetBrains Mono, monospace", color: typeMeta.color }}>{s.minutes}m</span>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {showLog && (
-        <LogSessionModal item={item} onClose={() => setShowLog(false)} onLog={(session) => onUpdate({ sessions: [...(item.sessions || []), session] })} />
-      )}
-    </Panel>
-  );
-}
-
-function LearningModule({ items, setItems }) {
-  const [showAdd, setShowAdd] = useState(false);
-  const [title, setTitle] = useState("");
-  const [type, setType] = useState("Course");
-  const [provider, setProvider] = useState("");
-  const [targetDate, setTargetDate] = useState("");
-  const [expiryDate, setExpiryDate] = useState("");
-  const [totalHours, setTotalHours] = useState("");
-
-  const [typeFilter, setTypeFilter] = useState("all");
-  const [statusFilter, setStatusFilter] = useState("all");
-
-  const addItem = () => {
-    if (!title.trim()) return;
-    setItems([{
-      id: uid(), title: title.trim(), type, provider: provider.trim(), status: "not_started",
-      progress: 0, targetDate, expiryDate: type === "Certification" ? expiryDate : "",
-      totalHours: parseFloat(totalHours) || 0, notes: "", links: [],
-      sessions: [], createdAt: todayStr(), startedAt: null, completedAt: null,
-    }, ...items]);
-    setTitle(""); setProvider(""); setTargetDate(""); setExpiryDate(""); setTotalHours(""); setShowAdd(false);
-  };
-
-  const updateItem = (id, updates) => setItems(items.map(i => i.id === id ? { ...i, ...updates } : i));
-  const removeItem = (id) => setItems(items.filter(i => i.id !== id));
-
-  const visible = items.filter(i => {
-    if (typeFilter !== "all" && i.type !== typeFilter) return false;
-    if (statusFilter !== "all" && i.status !== statusFilter) return false;
-    return true;
-  });
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between flex-wrap gap-3">
-        <div>
-          <Eyebrow color={T.violet}>Knowledge & Skills</Eyebrow>
-          <h2 style={{ fontFamily: "Fraunces, serif", fontSize: 26, color: T.text }}>Learning</h2>
-        </div>
-        <PrimaryBtn color={T.violet} onClick={() => setShowAdd(true)}><Plus size={16} /> New item</PrimaryBtn>
-      </div>
-
-      <LearningStatsRow items={items} />
-      <WeeklyStudyChart items={items} />
-
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="flex gap-1.5">
-          {[{ id: "all", label: "All types" }, ...LEARNING_TYPES].map(t => {
-            const active = typeFilter === t.id;
-            const color = t.color || T.violet;
-            return (
-              <button key={t.id} onClick={() => setTypeFilter(t.id)}
-                className="text-xs px-2.5 py-1 rounded-full font-semibold"
-                style={{ background: active ? color + "22" : T.surface2, color: active ? color : T.muted, border: `1px solid ${active ? color : T.line}` }}>
-                {t.label}
-              </button>
-            );
-          })}
-        </div>
-        <div className="flex gap-1.5">
-          {[{ id: "all", label: "All status" }, ...LEARNING_STATUS].map(s => {
-            const active = statusFilter === s.id;
-            const color = s.color || T.muted;
-            return (
-              <button key={s.id} onClick={() => setStatusFilter(s.id)}
-                className="text-xs px-2.5 py-1 rounded-full font-semibold"
-                style={{ background: active ? color + "22" : T.surface2, color: active ? color : T.muted, border: `1px solid ${active ? color : T.line}` }}>
-                {s.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      <div className="grid md:grid-cols-2 gap-4">
-        {visible.map(item => (
-          <LearningItemCard
-            key={item.id} item={item}
-            onUpdate={(updates) => updateItem(item.id, updates)}
-            onDelete={() => removeItem(item.id)}
-          />
-        ))}
-        {visible.length === 0 && (
-          <div className="col-span-2 text-center py-10" style={{ color: T.muted }}>
-            {items.length === 0 ? "Nothing here yet — add a course, book, or certification to start tracking." : "Nothing matches these filters."}
-          </div>
-        )}
-      </div>
-
-      {showAdd && (
-        <Modal title="New learning item" onClose={() => setShowAdd(false)}>
-          <div className="space-y-3">
-            <div>
-              <Eyebrow>Type</Eyebrow>
-              <div className="grid grid-cols-3 gap-1.5">
-                {LEARNING_TYPES.map(t => {
-                  const Icon = t.icon;
-                  const active = type === t.id;
-                  return (
-                    <button key={t.id} onClick={() => setType(t.id)}
-                      className="flex flex-col items-center gap-1 py-2 rounded-lg text-xs font-medium"
-                      style={{ background: active ? t.color + "22" : T.surface2, border: active ? `1px solid ${t.color}` : `1px solid ${T.line}`, color: active ? t.color : T.muted }}>
-                      <Icon size={16} /> {t.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-            <div>
-              <Eyebrow>Title</Eyebrow>
-              <Input autoFocus value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. Advanced React Patterns" onKeyDown={e => e.key === "Enter" && addItem()} />
-            </div>
-            <div>
-              <Eyebrow>{type === "Book" ? "Author" : type === "Certification" ? "Issuing body" : "Provider"}</Eyebrow>
-              <Input value={provider} onChange={e => setProvider(e.target.value)} placeholder={type === "Book" ? "e.g. Robert C. Martin" : "e.g. Coursera, AWS"} />
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Eyebrow>Target date</Eyebrow>
-                <Input type="date" value={targetDate} onChange={e => setTargetDate(e.target.value)} />
-              </div>
-              <div>
-                <Eyebrow>Est. total hours</Eyebrow>
-                <Input type="number" value={totalHours} onChange={e => setTotalHours(e.target.value)} placeholder="optional" />
-              </div>
-            </div>
-            {type === "Certification" && (
-              <div>
-                <Eyebrow icon={AlertTriangle}>Expiry date (optional)</Eyebrow>
-                <Input type="date" value={expiryDate} onChange={e => setExpiryDate(e.target.value)} />
-              </div>
-            )}
-            <PrimaryBtn color={T.violet} onClick={addItem} style={{ width: "100%", justifyContent: "center" }}>Add item</PrimaryBtn>
-          </div>
-        </Modal>
-      )}
-    </div>
-  );
-}
-
-function SettingsModule({ allData, applyImport, integrations, setIntegrations, workouts, setWorkouts, resetAllAppData, settingsPassword, setSettingsPassword }) {
-  const [importError, setImportError] = useState("");
-  const [importedOk, setImportedOk] = useState(false);
-
-  const exportData = () => {
-    const blob = new Blob([JSON.stringify(allData, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `lifeos-backup-${todayStr()}.json`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
-
-  const handleFile = (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    setImportError(""); setImportedOk(false);
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const parsed = JSON.parse(reader.result);
-        applyImport(parsed);
-        setImportedOk(true);
-      } catch (err) {
-        setImportError(err.message || "Could not read that file — make sure it's a LifeOS backup JSON.");
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = "";
-  };
-
-  return (
-    <div className="space-y-4">
-      <div>
-        <Eyebrow color={T.muted}>System</Eyebrow>
-        <h2 style={{ fontFamily: "Fraunces, serif", fontSize: 26, color: T.text }}>Settings</h2>
-      </div>
-
-      <div>
-        <Eyebrow color={T.sky}>Integrations</Eyebrow>
-        <IntegrationsPanel integrations={integrations} setIntegrations={setIntegrations} workouts={workouts} setWorkouts={setWorkouts} />
-      </div>
-
-      <DangerZonePanel settingsPassword={settingsPassword} setSettingsPassword={setSettingsPassword} onClearAll={resetAllAppData} />
-
-      <div>
-        <Eyebrow color={T.muted}>Backup</Eyebrow>
-      </div>
-      <Panel style={{ padding: 18 }}>
-        <Eyebrow>Backup your data</Eyebrow>
-        <p style={{ color: T.muted, fontSize: 13, marginBottom: 12 }}>
-          Download everything — habits, goals, transactions, workouts, tasks, and journal entries — as a single JSON file.
-        </p>
-        <PrimaryBtn onClick={exportData}><Download size={16} /> Export backup</PrimaryBtn>
-      </Panel>
-
-      <Panel style={{ padding: 18 }}>
-        <Eyebrow>Restore from backup</Eyebrow>
-        <p style={{ color: T.muted, fontSize: 13, marginBottom: 12 }}>
-          Importing replaces your current data with the contents of the backup file.
-        </p>
-        <label
-          className="px-4 py-2 rounded-xl font-semibold text-sm inline-flex items-center gap-2 cursor-pointer"
-          style={{ background: T.surface2, color: T.text, border: `1px solid ${T.line}`, fontFamily: "Inter, sans-serif" }}
-        >
-          <Upload size={16} /> Choose file
-          <input type="file" accept="application/json" onChange={handleFile} style={{ display: "none" }} />
-        </label>
-        {importedOk && <div style={{ color: T.teal, fontSize: 13, marginTop: 10 }}>Backup restored successfully.</div>}
-        {importError && <div style={{ color: T.coral, fontSize: 13, marginTop: 10 }}>{importError}</div>}
-      </Panel>
-    </div>
-  );
-}
-
 /* ================= DASHBOARD (daily briefing) ================= */
 
 function Divider() {
@@ -4208,10 +1690,15 @@ function DashboardEditModal({ profile, setProfile, schedule, setSchedule, vitals
 
 /* ================= Dashboard widgets ================= */
 
-function WidgetShell({ id, title, color, icon: Icon, draggable, onDragStart, onDragOver, onDrop, dimmed, children }) {
+function WidgetShell({ id, title, color, icon: Icon, draggable, onDragStart, onDragOver, onDrop, dimmed, highlight, children }) {
   return (
     <Panel
-      style={{ padding: 16, opacity: dimmed ? 0.4 : 1 }}
+      style={{
+        padding: 16,
+        opacity: dimmed ? 0.4 : 1,
+        borderColor: highlight ? `${color || T.brass}88` : undefined,
+        boxShadow: highlight ? `0 0 0 1px ${color || T.brass}55, 0 18px 28px -20px rgba(0,0,0,0.75)` : undefined,
+      }}
       draggable={draggable}
       onDragStart={() => onDragStart(id)}
       onDragOver={(e) => { e.preventDefault(); onDragOver && onDragOver(id); }}
@@ -4227,24 +1714,35 @@ function WidgetShell({ id, title, color, icon: Icon, draggable, onDragStart, onD
   );
 }
 
-function QuickActionsBar({ setTab }) {
+function QuickActionsBar({ setTab, onQuickAdd }) {
   const actions = [
-    { label: "Habit", icon: Flame, color: T.brass, tab: "habits" },
-    { label: "Task", icon: ListTodo, color: T.sky, tab: "tasks" },
-    { label: "Spend", icon: Wallet, color: T.teal, tab: "finance" },
-    { label: "Workout", icon: Dumbbell, color: T.coral, tab: "fitness" },
-    { label: "Meal", icon: Utensils, color: T.gold, tab: "nutrition" },
-    { label: "Journal", icon: BookOpen, color: T.gold, tab: "journal" },
+    { label: "Add Meal", icon: Utensils, color: T.gold, type: "meal" },
+    { label: "Add Habit", icon: Flame, color: T.brass, type: "habit" },
+    { label: "Log Expense", icon: Wallet, color: T.teal, type: "expense" },
+    { label: "Add Task", icon: ListTodo, color: T.sky, type: "task" },
+    { label: "Learn", icon: GraduationCap, color: T.violet, type: "learning" },
+    { label: "Journal", icon: BookOpen, color: T.gold, type: "journal" },
+    { label: "More", icon: Plus, color: T.muted, type: "goal" },
   ];
+
   return (
-    <div className="flex flex-wrap gap-2">
+    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
       {actions.map(a => {
         const Icon = a.icon;
         return (
-          <button key={a.label} onClick={() => setTab(a.tab)}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold"
-            style={{ background: a.color + "18", color: a.color, border: `1px solid ${T.line}` }}>
-            <Icon size={14} /> {a.label}
+          <button
+            key={a.label}
+            onClick={() => onQuickAdd(a.type)}
+            className="flex items-center justify-center gap-2 rounded-xl px-3 py-3 text-xs font-semibold transition-colors"
+            style={{
+              background: a.color + "18",
+              color: a.color,
+              border: `1px solid ${T.line}`,
+              minHeight: 48,
+            }}
+          >
+            <Icon size={15} />
+            <span>{a.label}</span>
           </button>
         );
       })}
@@ -4320,7 +1818,6 @@ function GlobalSearch({ habits, tasks, goals, tx, workouts, journal, calorieLog,
     tasks.forEach(t => t.text.toLowerCase().includes(s) && out.push({ text: t.text, group: "Task", tab: "tasks", color: T.sky }));
     goals.forEach(g => g.title.toLowerCase().includes(s) && out.push({ text: g.title, group: "Goal", tab: "goals", color: T.violet }));
     tx.forEach(t => (t.note || t.category).toLowerCase().includes(s) && out.push({ text: t.note || t.category, group: "Finance", tab: "finance", color: T.teal }));
-    workouts.forEach(w => w.type.toLowerCase().includes(s) && out.push({ text: `${w.type} · ${fmtDate(w.date)}`, group: "Fitness", tab: "fitness", color: T.coral }));
     journal.forEach(j => j.text.toLowerCase().includes(s) && out.push({ text: j.text.slice(0, 60), group: "Journal", tab: "journal", color: T.gold }));
     calorieLog.forEach(c => c.name.toLowerCase().includes(s) && out.push({ text: `${c.name} · ${fmtDate(c.date)}`, group: "Nutrition", tab: "nutrition", color: T.gold }));
     return out.slice(0, 8);
@@ -4395,13 +1892,9 @@ function WeeklyTrendChart({ scoreLog }) {
   );
 }
 
-function LifeScoreBreakdown({ habitScore, taskScore, vitalsScore, financeScore }) {
-  const rows = [
-    { label: "Habits", value: habitScore, weight: 30, color: T.brass },
-    { label: "Tasks", value: taskScore, weight: 25, color: T.sky },
-    { label: "Vitals", value: vitalsScore, weight: 25, color: T.coral },
-    { label: "Finance", value: financeScore, weight: 20, color: T.teal },
-  ];
+function LifeScoreBreakdown({ categories }) {
+  const rows = categories || [];
+  if (rows.length === 0) return <div className="text-sm" style={{ color: T.muted }}>Add activity to start your Life Score.</div>;
   return (
     <div className="space-y-2.5">
       {rows.map(r => (
@@ -4415,6 +1908,29 @@ function LifeScoreBreakdown({ habitScore, taskScore, vitalsScore, financeScore }
           </div>
         </div>
       ))}
+    </div>
+  );
+}
+
+function ScorePieChart({ score, color }) {
+  const data = [
+    { name: "Achieved", value: Math.max(0, Math.min(100, score)) },
+    { name: "Remaining", value: Math.max(0, 100 - score) },
+  ];
+
+  return (
+    <div style={{ position: "relative", width: 108, height: 108, flexShrink: 0 }}>
+      <ResponsiveContainer width="100%" height="100%">
+        <PieChart>
+          <Pie data={data} dataKey="value" innerRadius={35} outerRadius={49} paddingAngle={2} startAngle={90} endAngle={-270}>
+            <Cell fill={color} />
+            <Cell fill={T.line} />
+          </Pie>
+        </PieChart>
+      </ResponsiveContainer>
+      <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 18, fontWeight: 600, color: T.text }}>{score}</div>
+      </div>
     </div>
   );
 }
@@ -4534,13 +2050,56 @@ function AchievementsWidget({ habits, tasks, journal, waterLog, vitals, nutritio
   );
 }
 
-function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, journal, schedule, setSchedule, vitals, setVitals, profile, setProfile, scoreLog, setScoreLog, calorieLog, setCalorieLog, waterLog, setWaterLog, dashboardOrder, setDashboardOrder, setTab }) {
+function DashboardInsightStrip({ score, remaining, waterMl, waterGoal, focusText, nextText, tasksPending }) {
+  const budgetTone = remaining >= 0 ? T.teal : T.coral;
+  const hydrationPct = waterGoal ? Math.min(100, Math.round((waterMl / waterGoal) * 100)) : 0;
+  const chips = [
+    { label: "Score", value: `${score}/100`, color: T.teal, helper: "day pulse" },
+    { label: "Budget", value: remaining >= 0 ? `${fmtMoney(remaining)} left` : `${fmtMoney(Math.abs(remaining))} over`, color: budgetTone, helper: "today" },
+    { label: "Hydration", value: `${hydrationPct}%`, color: T.sky, helper: `${waterMl} / ${waterGoal || 2500} ml` },
+    { label: "Focus", value: tasksPending ? `${tasksPending} open` : "Clear", color: T.brass, helper: focusText },
+  ];
+
+  return (
+    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      {chips.map((chip) => (
+        <div key={chip.label} className="rounded-2xl p-3" style={{ background: T.surface2, border: `1px solid ${T.line}`, boxShadow: "0 10px 24px -18px rgba(0,0,0,0.7)" }}>
+          <div className="flex items-center justify-between gap-2">
+            <div style={{ fontSize: 10, letterSpacing: "0.12em", textTransform: "uppercase", color: T.muted }}>{chip.label}</div>
+            <span className="rounded-full px-1.5 py-0.5" style={{ background: `${chip.color}20`, color: chip.color, fontSize: 9, fontWeight: 700 }}>{chip.helper}</span>
+          </div>
+          <div className="mt-2" style={{ color: chip.color, fontFamily: "JetBrains Mono, monospace", fontSize: 18, fontWeight: 700, lineHeight: 1.3 }}>{chip.value}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Dashboard({ habits, setHabits, goals, setGoals, tx, workouts, tasks, setTasks, journal, schedule, setSchedule, vitals, setVitals, profile, setProfile, scoreLog, setScoreLog, calorieLog, setCalorieLog, macroLog, waterLog, waterIntake, learningItems, people, setWaterLog, dashboardOrder, setDashboardOrder, hiddenWidgets, setHiddenWidgets, defaultDashboardLayout, setDefaultDashboardLayout, setTab, onQuickAdd }) {
   const today = todayStr();
+  const [dashboardView, setDashboardView] = useState("day");  // "day" or "week"
   const [showEdit, setShowEdit] = useState(false);
   const [showAddSteps, setShowAddSteps] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [onboardingGoals, setOnboardingGoals] = useState({
+    caloriesGoal: vitals.caloriesGoal || 2200,
+    proteinGoal: vitals.proteinGoal || 150,
+    waterGoal: vitals.waterGoal || 2500,
+    stepsGoal: vitals.stepsGoal || 10000,
+  });
   const [stepsToAdd, setStepsToAdd] = useState("");
   const [dragWidget, setDragWidget] = useState(null);
+  const [dragOverId, setDragOverId] = useState(null);
+  const [showWidgetManager, setShowWidgetManager] = useState(false);
+  const [focusMode, setFocusMode] = useState(false);
+  const [dashboardPreset, setDashboardPreset] = useState("day");
   const [notifPermission, setNotifPermission] = useState(typeof Notification !== "undefined" ? Notification.permission : "unsupported");
+
+  useEffect(() => {
+    // Only show onboarding if this is a fresh app and goals are truly not set
+    const hasNeverBeenConfigured = !vitals.caloriesGoal && vitals.caloriesGoal !== 0;  // undefined check
+    setShowOnboarding(false);  // Disabled for now - too aggressive. User can edit goals in Settings
+  }, [vitals]);
 
   // Quick-add task form (priority + recurrence) shown inside the Tasks widget.
   const [qtText, setQtText] = useState("");
@@ -4554,11 +2113,27 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
     setStepsToAdd(""); setShowAddSteps(false);
   };
 
-  const todaysMeals = calorieLog.filter(c => c.date === today);
-  const consumedToday = todaysMeals.reduce((sum, m) => sum + m.calories, 0);
-  const proteinToday = Math.round(todaysMeals.reduce((sum, m) => sum + (m.protein || 0), 0));
-  const fatsToday = Math.round(todaysMeals.reduce((sum, m) => sum + (m.fats || 0), 0));
-  const carbsToday = Math.round(todaysMeals.reduce((sum, m) => sum + (m.carbs || 0), 0));
+  const nutritionStats = getNutritionStats(calorieLog, macroLog, today, vitals);
+  const consumedToday = nutritionStats.calories;
+  const proteinToday = Math.round(nutritionStats.protein);
+  const fatsToday = Math.round(nutritionStats.fats);
+  const carbsToday = Math.round(nutritionStats.carbs);
+
+  // Weekly view calculations
+  const week = daysAgoArr(7);
+  const weeklyHabitStats = week.map(d => {
+    const dayHabits = habits.filter(h => !h.archived && h.completions[d]);
+    return { date: d, completed: dayHabits.length, total: habits.filter(h => !h.archived).length };
+  });
+  const weeklyTaskStats = week.map(d => {
+    const dayTasks = tasks.filter(t => t.dueDate === d);
+    const completed = dayTasks.filter(t => t.done).length;
+    return { date: d, completed, total: dayTasks.length };
+  });
+  const weeklyCalories = week.map(d => {
+    const meals = calorieLog.filter(c => c.date === d);
+    return { date: d, calories: meals.reduce((s, m) => s + m.calories, 0) };
+  });
 
   const addMeal = (entry) => setCalorieLog([{ ...entry, date: today }, ...calorieLog]);
   const updateMeal = (id, updates) => setCalorieLog(calorieLog.map(c => c.id === id ? { ...c, ...updates } : c));
@@ -4567,10 +2142,10 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
   const timeGreeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
 
   const activeHabits = habits.filter(h => !h.archived);
-  const habitsDone = activeHabits.filter(h => h.completions[today]).length;
-  const habitPct = activeHabits.length ? habitsDone / activeHabits.length : 1;
+  const habitStats = getHabitStats(habits, today);
+  const taskStats = getTaskStats(tasks, today);
+  const habitsDone = habitStats.completed;
 
-  const week = daysAgoArr(7);
   const habitStatus = (h) => {
     if (h.completions[today]) return "green";
     const warmThisWeek = week.some(d => h.completions[d]);
@@ -4596,6 +2171,14 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
       next = [{ ...task, id: uid(), done: false, dueDate: shiftDate(base, addDays) }, ...next];
     }
     setTasks(next);
+    if (task.goalId && task.updateGoalProgress && setGoals) {
+      const progressDelta = willBeDone ? 5 : -5;
+      setGoals(goals.map(goal => {
+        if (goal.id !== task.goalId) return goal;
+        const progress = Math.max(0, Math.min(100, (Number(goal.progress) || 0) + progressDelta));
+        return { ...goal, progress, progressHistory: [...(goal.progressHistory || []).filter(entry => entry.date !== today), { date: today, progress }] };
+      }));
+    }
   };
 
   const addQuickTask = () => {
@@ -4607,21 +2190,19 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
     setQtText(""); setQtPriority("Medium"); setQtRecurrence("none");
   };
 
-  const vitalsChecks = [];
-  if (vitals.caloriesGoal > 0) vitalsChecks.push(consumedToday <= vitals.caloriesGoal);
-  if (vitals.proteinGoal > 0) vitalsChecks.push(proteinToday >= vitals.proteinGoal);
-  if (vitals.fatsGoal > 0) vitalsChecks.push(fatsToday <= vitals.fatsGoal);
-  if (vitals.stepsGoal > 0) vitalsChecks.push(vitals.steps >= vitals.stepsGoal);
-  if (vitals.sleepGoal > 0) vitalsChecks.push(vitals.sleepHours >= vitals.sleepGoal);
-  const vitalsScore = vitalsChecks.length ? (vitalsChecks.filter(Boolean).length / vitalsChecks.length) * 100 : 0;
+  const saveOnboarding = () => {
+    setVitals({
+      ...vitals,
+      caloriesGoal: Number(onboardingGoals.caloriesGoal) || 2200,
+      proteinGoal: Number(onboardingGoals.proteinGoal) || 150,
+      waterGoal: Number(onboardingGoals.waterGoal) || 2500,
+      stepsGoal: Number(onboardingGoals.stepsGoal) || 10000,
+    });
+    setShowOnboarding(false);
+  };
 
-  const taskScore = tasks.length ? (tasks.filter(t => t.done).length / tasks.length) * 100 : 0;
-  const financeScore = vitals.dailyBudget > 0 ? Math.max(0, Math.min(100, (remaining / vitals.dailyBudget) * 100 + 50)) : 0;
-  const habitScore = activeHabits.length
-    ? (activeHabits.reduce((sum, h) => sum + (h.completions[today] ? (h.impactWeight || 3) : 0), 0) /
-       activeHabits.reduce((sum, h) => sum + (h.impactWeight || 3), 0)) * 100
-    : 0;
-  const score = Math.round(habitScore * 0.3 + taskScore * 0.25 + vitalsScore * 0.25 + financeScore * 0.2);
+  const scoreModel = useMemo(() => getAvailableLifeScore({ tasks, habits, goals, tx, calorieLog, macroLog, learningItems, journal, vitals, today }), [tasks, habits, goals, tx, calorieLog, macroLog, learningItems, journal, vitals, today]);
+  const score = scoreModel.score;
   const scoreColor = score >= 80 ? T.teal : score >= 55 ? T.gold : T.coral;
 
   const yesterdayStr = useMemo(() => shiftDate(today, -1), [today]);
@@ -4659,6 +2240,35 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
     return risks[0].text;
   }, [vitals, consumedToday, proteinToday]);
 
+  const dashboardInsights = useMemo(() => computeDashboardInsights({
+    habits: activeHabits,
+    tasks: tasks,
+    tx: tx,
+    vitals: vitals,
+    today,
+    waterMl: waterLog[today] || 0,
+    waterGoal: vitals.waterGoal || 2500,
+  }), [activeHabits, tasks, tx, vitals, today, waterLog]);
+
+  const nutritionSummary = useMemo(() => {
+    const caloriesLeft = Math.round((vitals.caloriesGoal || 0) - consumedToday);
+    const proteinLeft = Math.round((vitals.proteinGoal || 0) - proteinToday);
+    const carbsLeft = Math.round((vitals.carbsGoal || 250) - carbsToday);
+    const fatsLeft = Math.round((vitals.fatsGoal || 70) - fatsToday);
+    const waterLeft = Math.max(0, Math.round((vitals.waterGoal || 0) - (waterLog[today] || 0)));
+    const waterUnit = vitals.waterUnit || "ml";
+    const waterDisplay = waterUnit === "liters" ? (waterLeft / 1000).toFixed(1) : waterUnit === "cups" ? Math.round(waterLeft / 250) : waterLeft;
+    const waterSuffix = waterUnit === "liters" ? "L" : waterUnit === "cups" ? "cups" : "ml";
+
+    return [
+      { label: "Calories", value: Math.abs(caloriesLeft), unit: "left", color: T.gold, direction: caloriesLeft >= 0 ? "left" : "over", suffix: " kcal" },
+      { label: "Protein", value: Math.abs(proteinLeft), unit: proteinLeft >= 0 ? "left" : "over", color: T.coral, direction: proteinLeft >= 0 ? "left" : "over", suffix: "g" },
+      { label: "Carbs", value: Math.abs(carbsLeft), unit: carbsLeft >= 0 ? "left" : "over", color: T.brass, direction: carbsLeft >= 0 ? "left" : "over", suffix: "g" },
+      { label: "Fats", value: Math.abs(fatsLeft), unit: fatsLeft >= 0 ? "left" : "over", color: T.sky, direction: fatsLeft >= 0 ? "left" : "over", suffix: "g" },
+      { label: "Water", value: waterDisplay, unit: waterSuffix, color: T.sky, direction: "left", suffix: "" },
+    ];
+  }, [consumedToday, proteinToday, carbsToday, fatsToday, vitals, waterLog, today]);
+
   const nextText = useMemo(() => {
     const now = new Date();
     const nowStr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
@@ -4671,13 +2281,37 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
     return `${upcoming.label} ${when}.`;
   }, [schedule]);
 
-  const missionDone = tasks.filter(t => t.done).length;
-  const missionText = tasks.length ? `${missionDone}/${tasks.length} tasks completed.` : "No tasks set yet.";
+  const missionText = taskStats.total ? `${taskStats.completed}/${taskStats.total} tasks completed.` : "No tasks set yet.";
   const moneyText = remaining >= 0 ? `${fmtMoney(remaining)} left today.` : `${fmtMoney(Math.abs(remaining))} over budget today.`;
   const greetName = profile.name ? `, ${profile.name}` : "";
+  const nutritionInsight = useMemo(() => {
+    const waterRemaining = Math.max(0, (vitals.waterGoal || 2500) - (waterLog[today] || 0));
+    const proteinRemaining = Math.max(0, (vitals.proteinGoal || 0) - proteinToday);
+    if (proteinRemaining > 0 && proteinRemaining <= 30) return "Protein target is within reach.";
+    if (waterRemaining <= 500) return "Water is slightly behind schedule.";
+    if (consumedToday > (vitals.caloriesGoal || 2200)) return `${Math.round(consumedToday - (vitals.caloriesGoal || 2200))} kcal over today's target.`;
+    if (consumedToday <= (vitals.caloriesGoal || 2200)) return "You are on track for today.";
+    return "You are tracking well today.";
+  }, [consumedToday, proteinToday, vitals, waterLog, today]);
 
   // Smart Reminders — derived alerts, independent of the Focus/Risk lines above.
-  const waterMl = waterLog[today] || 0;
+  const waterMl = getWaterForDate(today, waterLog, waterIntake);
+  const dashboardOverview = useMemo(() => getDashboardOverview({ today, habits, tasks, goals, tx, calorieLog, macroLog, waterLog, waterIntake, learningItems, journal, people }), [today, habits, tasks, goals, tx, calorieLog, macroLog, waterLog, waterIntake, learningItems, journal, people]);
+  const weeklyReview = useMemo(() => getWeeklyReview({ today, habits, tasks, goals, tx, calorieLog, macroLog, learningItems, journal }), [today, habits, tasks, goals, tx, calorieLog, macroLog, learningItems, journal]);
+  const dashboardPriorities = useMemo(() => {
+    const priorities = [];
+    const overdue = tasks.filter(task => !task.done && task.dueDate && task.dueDate < today);
+    if (overdue.length) priorities.push({ text: `${overdue.length} overdue task${overdue.length === 1 ? "" : "s"} need attention.`, tab: "tasks", color: T.coral });
+    const incompleteHabit = activeHabits.find(habit => !habit.completions[today]);
+    if (incompleteHabit) priorities.push({ text: `Complete ${incompleteHabit.name}.`, tab: "habits", color: T.brass });
+    if (vitals.dailyBudget > 0 && remaining > vitals.dailyBudget * 0.8) priorities.push({ text: "Most of today's budget is still available.", tab: "finance", color: T.teal });
+    if (dashboardOverview.goals.averageProgress != null && dashboardOverview.goals.averageProgress < 30) priorities.push({ text: "Review your lowest-progress goal.", tab: "goals", color: T.violet });
+    if (dashboardOverview.learning.minutes === 0 && learningItems.length) priorities.push({ text: "No learning time logged today.", tab: "learning", color: T.sky });
+    if (dashboardOverview.relationshipFollowUps.length) priorities.push({ text: `${dashboardOverview.relationshipFollowUps.length} relationship follow-up${dashboardOverview.relationshipFollowUps.length === 1 ? "" : "s"} due.`, tab: "relationships", color: T.coral });
+              <div><div className="text-xs" style={{ color: T.muted }}>Network</div><div className="font-mono text-sm" style={{ color: dashboardOverview.relationshipFollowUps.length ? T.coral : T.text }}>{dashboardOverview.relationshipFollowUps.length ? `${dashboardOverview.relationshipFollowUps.length} follow-up${dashboardOverview.relationshipFollowUps.length === 1 ? "" : "s"} due` : dashboardOverview.upcomingRelationship ? dashboardOverview.upcomingRelationship.label : "Nothing upcoming"}</div></div>
+                      learningItems={learningItems}
+    return priorities.slice(0, 4);
+  }, [tasks, today, activeHabits, vitals, remaining, dashboardOverview, learningItems.length]);
   const smartReminders = useMemo(() => {
     const list = [];
     const overdue = tasks.filter(t => !t.done && t.dueDate && t.dueDate < today);
@@ -4724,7 +2358,43 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
     clamp01(waterMl / (vitals.waterGoal || 2500)) * 20
   );
 
-  const order = reconcileWidgetOrder(dashboardOrder);
+  const toggleWidgetVisibility = (widgetId) => {
+    const currentlyHidden = hiddenWidgets.includes(widgetId);
+    if (currentlyHidden) {
+      setHiddenWidgets(prev => prev.filter(id => id !== widgetId));
+      setDashboardOrder(prev => reconcileWidgetOrder(prev.includes(widgetId) ? prev : [...prev, widgetId]));
+    } else {
+      setHiddenWidgets(prev => [...prev, widgetId]);
+    }
+  };
+
+  const dashboardLayout = useDashboardLayout({ dashboardOrder, hiddenWidgets, defaultDashboardLayout });
+  const order = dashboardLayout.order;
+  const focusLayout = dashboardLayout.focusLayout;
+  const isMobile = dashboardLayout.isMobile;
+  const presetVisible = DASHBOARD_PRESETS[dashboardPreset]?.visible || DASHBOARD_PRESETS.day.visible;
+  const displayOrder = focusMode
+    ? focusLayout
+    : (isMobile ? presetVisible.filter(id => WIDGET_DEFS[id] && !hiddenWidgets.includes(id)) : order.filter(id => WIDGET_DEFS[id] && !hiddenWidgets.includes(id)));
+
+  const applyPreset = (presetName) => {
+    const next = applyDashboardPreset(presetName, hiddenWidgets, dashboardOrder);
+    setDashboardPreset(presetName);
+    setDashboardOrder(next.order);
+    setHiddenWidgets(next.hidden);
+  };
+
+  const saveCurrentLayoutAsDefault = () => {
+    const nextLayout = dashboardLayout.saveCurrentLayoutAsDefault();
+    setDefaultDashboardLayout(nextLayout);
+  };
+
+  const applyDefaultLayout = () => {
+    const { nextOrder, nextHidden } = dashboardLayout.applyDefaultLayout();
+    setDashboardOrder(nextOrder);
+    setHiddenWidgets(nextHidden);
+  };
+
   const moveWidget = (targetId) => {
     if (!dragWidget || dragWidget === targetId) return;
     const list = [...order];
@@ -4734,18 +2404,14 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
     list.splice(to, 0, moved);
     setDashboardOrder(list);
     setDragWidget(null);
+    setDragOverId(null);
   };
 
   const widgetContent = {
     score: (
       <div>
         <div className="flex items-center gap-5 mb-4">
-          <div style={{ position: "relative", width: 76, height: 76 }}>
-            <Ring pct={score / 100} color={scoreColor} size={76} stroke={7} label="" value="" />
-            <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
-              <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 18, fontWeight: 600, color: T.text }}>{score}</div>
-            </div>
-          </div>
+          <ScorePieChart score={score} color={scoreColor} />
           <div>
             <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 22, color: T.text }}>
               {score}<span style={{ color: T.muted, fontSize: 14 }}>/100</span>
@@ -4756,7 +2422,7 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
             <div style={{ color: T.muted, fontSize: 12 }}>vs. yesterday</div>
           </div>
         </div>
-        <LifeScoreBreakdown habitScore={habitScore} taskScore={taskScore} vitalsScore={vitalsScore} financeScore={financeScore} />
+        <LifeScoreBreakdown categories={scoreModel.categories} />
       </div>
     ),
     focus: (
@@ -4810,7 +2476,12 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
               </button>
             );
           })}
-          {pendingTasks.length === 0 && <div style={{ color: T.muted, fontSize: 13 }}>All tasks done — nice.</div>}
+          {pendingTasks.length === 0 && (
+            <div className="rounded-xl border px-3 py-2" style={{ color: T.muted, fontSize: 13, background: `${T.teal}10`, borderColor: T.line }}>
+              <div>All tasks done — nice.</div>
+              <button onClick={() => setTab("tasks")} className="mt-2 text-xs font-semibold" style={{ color: T.teal }}>Open planner</button>
+            </div>
+          )}
         </div>
       </div>
     ),
@@ -4832,20 +2503,11 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
             </button>
           );
         })}
-      </div>
-    ),
-    vitals: (
-      <div className="grid grid-cols-2 gap-4">
-        <VitalStat icon={Zap} color={T.gold} label="Calories" value={consumedToday} goal={vitals.caloriesGoal} />
-        <VitalStat icon={Egg} color={T.coral} label="Protein" value={proteinToday} goal={vitals.proteinGoal} suffix="g" />
-        <VitalStat icon={Droplet} color={T.sky} label="Fats" value={fatsToday} goal={vitals.fatsGoal} suffix="g" />
-        <div>
-          <VitalStat icon={Footprints} color={T.brass} label="Steps" value={vitals.steps.toLocaleString()} goal={null} />
-          <button onClick={() => setShowAddSteps(true)} className="mt-1.5 flex items-center gap-1 text-xs font-medium" style={{ color: T.sky }}>
-            <Plus size={12} /> Add steps
-          </button>
-        </div>
-        <VitalStat icon={Moon} color={T.violet} label="Sleep" value={fmtSleep(vitals.sleepHours)} goal={null} />
+        {activeHabits.length === 0 && (
+          <div className="col-span-2 rounded-xl border px-3 py-2" style={{ color: T.muted, fontSize: 13, background: `${T.gold}10`, borderColor: T.line }}>
+            No habits active yet. Add a routine to start your momentum.
+          </div>
+        )}
       </div>
     ),
     finance: (
@@ -4862,7 +2524,7 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
             </div>
           </>
         ) : (
-          <div className="col-span-2 text-sm" style={{ color: T.muted }}>Set a daily budget in Fitness to unlock finance summary.</div>
+          <div className="col-span-2 text-sm" style={{ color: T.muted }}>Set a daily budget in Finance settings to unlock this summary.</div>
         )}
       </div>
     ),
@@ -4894,7 +2556,6 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
     schedule: { title: "Today's Schedule", icon: Calendar, color: T.sky, viewAll: null },
     tasks: { title: "Tasks", icon: ListTodo, color: T.sky, viewAll: "tasks" },
     habits: { title: "Habits", icon: Flame, color: T.brass, viewAll: "habits" },
-    vitals: { title: "Vitals", icon: Zap, color: T.coral, viewAll: null },
     finance: { title: "Finance", icon: Wallet, color: T.teal, viewAll: null },
     goals: { title: "Goal Progress", icon: Target, color: T.violet, viewAll: "goals" },
     weeklyTrend: { title: "Weekly Trend", icon: TrendingUp, color: T.brass, viewAll: null },
@@ -4910,11 +2571,162 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
           <Eyebrow color={T.brass}>{new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}</Eyebrow>
           <h1 style={{ fontFamily: "Fraunces, serif", fontSize: 28, color: T.text }}>{timeGreeting}{greetName} 👋</h1>
         </div>
-        <IconBtn title="Edit today's briefing" onClick={() => setShowEdit(true)}><Edit3 size={18} /></IconBtn>
+        <div className="flex gap-2 items-center flex-wrap justify-end">
+          <button
+            onClick={() => setFocusMode(f => !f)}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold"
+            style={{ background: focusMode ? `${T.brass}26` : T.surface2, color: focusMode ? T.brass : T.text, border: `1px solid ${T.line}` }}
+          >
+            {focusMode ? "Exit focus" : "Focus mode"}
+          </button>
+          <button
+            onClick={() => setShowWidgetManager(true)}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold"
+            style={{ background: T.surface2, color: T.text, border: `1px solid ${T.line}` }}
+          >
+            Manage widgets
+          </button>
+          <div className="flex gap-1 rounded-lg p-1 flex-wrap" style={{ background: T.surface2 }}>
+            {Object.entries(DASHBOARD_PRESETS).map(([key, preset]) => (
+              <button
+                key={key}
+                onClick={() => applyPreset(key)}
+                className="px-2.5 py-1.5 rounded text-xs font-600 transition-all duration-200"
+                style={{
+                  background: dashboardPreset === key ? T.brass : "transparent",
+                  color: dashboardPreset === key ? "#14161C" : T.muted,
+                }}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+          <IconBtn title="Edit today's briefing" onClick={() => setShowEdit(true)}><Edit3 size={18} /></IconBtn>
+        </div>
       </div>
 
-      <QuickActionsBar setTab={setTab} />
+      {dashboardView === "week" && (
+        <Panel style={{ padding: 16, animation: "fadeIn 0.3s ease-out" }}>
+          <Eyebrow color={T.gold}>Weekly Overview</Eyebrow>
+          <div className="grid grid-cols-7 gap-2 mt-4">
+            {weeklyHabitStats.map((stat, i) => {
+              const d = new Date(stat.date);
+              const dayName = d.toLocaleDateString(undefined, { weekday: "short" });
+              const pct = stat.total > 0 ? (stat.completed / stat.total) * 100 : 0;
+              return (
+                <div key={stat.date} className="text-center">
+                  <div style={{ fontSize: 11, color: T.muted, marginBottom: 6 }}>{dayName}</div>
+                  <div className="h-16 rounded-lg flex items-center justify-center" style={{ background: T.surface2, border: `1px solid ${T.line}`, position: "relative" }}>
+                    <div className="absolute inset-0 rounded-lg" style={{
+                      background: `linear-gradient(180deg, ${GRAD[T.teal][0]}, ${GRAD[T.teal][1]})`,
+                      opacity: pct / 100,
+                      transition: "opacity 0.4s ease-out",
+                    }} />
+                    <div style={{ position: "relative", textAlign: "center", fontSize: 13, fontWeight: 600, color: T.text }}>
+                      {stat.completed}/{stat.total}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="mt-6 pt-6" style={{ borderTop: `1px solid ${T.line}` }}>
+            <Eyebrow color={T.sky} className="mb-3">Calories</Eyebrow>
+            <div className="grid grid-cols-7 gap-2">
+              {weeklyCalories.map(stat => {
+                const d = new Date(stat.date);
+                const dayName = d.toLocaleDateString(undefined, { weekday: "short" });
+                const goal = vitals.caloriesGoal || 2200;
+                const pct = Math.min(100, (stat.calories / goal) * 100);
+                return (
+                  <div key={stat.date} className="text-center">
+                    <div style={{ fontSize: 11, color: T.muted, marginBottom: 4 }}>{dayName}</div>
+                    <div className="h-12 rounded-lg flex items-end justify-center" style={{ background: T.surface2, border: `1px solid ${T.line}` }}>
+                      <div className="w-full rounded-b-md transition-all duration-300" style={{
+                        height: `${pct}%`,
+                        background: pct > 100 ? T.coral : pct > 80 ? T.gold : T.teal,
+                      }} />
+                    </div>
+                    <div style={{ fontSize: 10, color: T.muted, marginTop: 3 }}>{Math.round(stat.calories)}</div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </Panel>
+      )}
+
+      {dashboardView === "day" && (
+        <>
+          <DashboardInsightStrip
+        score={score}
+        remaining={remaining}
+        waterMl={waterMl}
+        waterGoal={vitals.waterGoal || 2500}
+        focusText={highestImpact}
+        nextText={nextText}
+        tasksPending={pendingTasks.length}
+      />
+
+      <QuickActionsBar setTab={setTab} onQuickAdd={onQuickAdd} />
+      <Panel style={{ padding: 16 }}>
+        <div className="flex items-center justify-between mb-3">
+          <Eyebrow color={T.brass}>Today overview</Eyebrow>
+          <span className="text-xs" style={{ color: T.muted }}>Live from every module</span>
+        </div>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div><div className="text-xs" style={{ color: T.muted }}>Tasks</div><div className="font-mono text-sm" style={{ color: T.text }}>{dashboardOverview.tasks.completed} done / {dashboardOverview.tasks.remaining} open</div></div>
+          <div><div className="text-xs" style={{ color: T.muted }}>Habits</div><div className="font-mono text-sm" style={{ color: T.text }}>{dashboardOverview.habits.completed}/{dashboardOverview.habits.total} complete</div></div>
+          <div><div className="text-xs" style={{ color: T.muted }}>Goals</div><div className="font-mono text-sm" style={{ color: T.text }}>{dashboardOverview.goals.averageProgress == null ? "No goals yet" : `${dashboardOverview.goals.averageProgress}% average`}</div></div>
+          <div><div className="text-xs" style={{ color: T.muted }}>Learning</div><div className="font-mono text-sm" style={{ color: T.text }}>{dashboardOverview.learning.minutes ? `${dashboardOverview.learning.minutes}m today` : "No study yet"}</div></div>
+          <div><div className="text-xs" style={{ color: T.muted }}>Spending</div><div className="font-mono text-sm" style={{ color: dashboardOverview.finance.spentToday ? T.coral : T.text }}>{fmtMoney(dashboardOverview.finance.spentToday)}</div></div>
+          <div><div className="text-xs" style={{ color: T.muted }}>Calories</div><div className="font-mono text-sm" style={{ color: dashboardOverview.nutrition.calories ? T.gold : T.text }}>{dashboardOverview.nutrition.calories ? `${dashboardOverview.nutrition.calories} kcal` : "No meals yet"}</div></div>
+          <div><div className="text-xs" style={{ color: T.muted }}>Journal</div><div className="font-mono text-sm" style={{ color: T.text }}>{dashboardOverview.journal.hasEntry ? `Mood ${dashboardOverview.journal.mood}/5` : "No entry yet"}</div></div>
+          <div><div className="text-xs" style={{ color: T.muted }}>Network</div><div className="font-mono text-sm" style={{ color: T.text }}>{dashboardOverview.upcomingRelationship ? dashboardOverview.upcomingRelationship.label : "Nothing upcoming"}</div></div>
+        </div>
+      </Panel>
+      <Panel style={{ padding: 16 }}>
+        <div className="grid md:grid-cols-2 gap-4">
+          <div>
+            <Eyebrow color={T.coral}>Today's priorities</Eyebrow>
+            <div className="mt-2 space-y-2">
+              {dashboardPriorities.length ? dashboardPriorities.map(priority => <button key={priority.text} onClick={() => setTab(priority.tab)} className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm" style={{ background: `${priority.color}12`, color: T.text, border: `1px solid ${T.line}` }}><span style={{ width: 6, height: 6, borderRadius: 999, background: priority.color }} />{priority.text}<span className="ml-auto text-xs" style={{ color: priority.color }}>Open</span></button>) : <div className="text-sm" style={{ color: T.muted }}>Nothing urgent from your current data.</div>}
+            </div>
+          </div>
+          <div>
+            <Eyebrow color={T.violet}>Insights</Eyebrow>
+            <div className="mt-2 space-y-2 text-sm" style={{ color: T.muted }}>
+              <div>{dashboardOverview.tasks.remaining ? `${Math.round((dashboardOverview.tasks.completed / Math.max(tasks.length, 1)) * 100)}% of tasks are complete.` : "No tasks logged yet."}</div>
+              <div>{dashboardOverview.habits.total ? `${Math.round((dashboardOverview.habits.completed / dashboardOverview.habits.total) * 100)}% of active habits are complete today.` : "No active habits yet."}</div>
+              <div>{dashboardOverview.learning.minutes ? `${dashboardOverview.learning.minutes} minutes studied today.` : "No learning session logged today."}</div>
+              {weeklyReview.bestArea && <div>This week's strongest area is {weeklyReview.bestArea}.</div>}
+            </div>
+          </div>
+        </div>
+      </Panel>
       <GlobalSearch habits={habits} tasks={tasks} goals={goals} tx={tx} workouts={workouts} journal={journal} calorieLog={calorieLog} setTab={setTab} />
+
+      <Panel style={{ padding: 16 }}>
+        <div className="flex items-center justify-between mb-3">
+          <Eyebrow color={T.gold}>Today</Eyebrow>
+          <div style={{ fontSize: 11, color: T.muted }}>Remaining</div>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-3">
+          {nutritionSummary.map(item => (
+            <div key={item.label} className="rounded-xl p-3" style={{ background: T.surface2, border: `1px solid ${T.line}` }}>
+              <div style={{ fontSize: 10, color: T.muted, textTransform: "uppercase", letterSpacing: "0.08em" }}>{item.label}</div>
+              <div className="mt-1" style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 18, color: item.color, fontWeight: 700 }}>
+                {item.direction === "over" ? "-" : ""}{item.value}{item.suffix}
+              </div>
+              <div style={{ fontSize: 10, color: T.muted, marginTop: 2 }}>{item.direction === "over" ? "over target" : item.unit}</div>
+            </div>
+          ))}
+        </div>
+        <div className="mt-3 rounded-lg px-3 py-2 text-xs" style={{ background: `${T.teal}12`, color: T.teal, border: `1px solid ${T.line}` }}>
+          {nutritionInsight}
+        </div>
+      </Panel>
 
       <div className="grid md:grid-cols-2 gap-4">
         <Panel style={{ padding: 16 }}>
@@ -4927,15 +2739,23 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
         </Panel>
       </div>
 
-      <div className="text-xs px-1" style={{ color: T.muted }}>Drag the grip handle on any card below to reorder your dashboard.</div>
+      <div className="text-xs px-1" style={{ color: T.muted }}>
+        {focusMode ? "Focus mode is on — only the essentials are visible." : "Drag the grip handle on any card below to reorder your dashboard."}
+      </div>
 
       <div className="space-y-4">
-        {order.map(id => {
+        {displayOrder.map(id => {
           const meta = widgetMeta[id];
           return (
             <WidgetShell
               key={id} id={id} title={meta.title} color={meta.color} icon={meta.icon}
-              draggable onDragStart={setDragWidget} onDrop={moveWidget} dimmed={dragWidget === id}
+              draggable
+              onDragStart={setDragWidget}
+              onDragOver={(e) => { e.preventDefault(); setDragOverId(id); }}
+              onDragLeave={() => setDragOverId(null)}
+              onDrop={moveWidget}
+              dimmed={dragWidget === id}
+              highlight={dragOverId === id}
             >
               {widgetContent[id]}
               {meta.viewAll && (
@@ -4946,18 +2766,44 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
         })}
       </div>
 
-      <FuelGauge
-        goal={vitals.caloriesGoal}
-        consumed={consumedToday}
-        proteinGoal={vitals.proteinGoal}
-        proteinConsumed={proteinToday}
-        fatsGoal={vitals.fatsGoal}
-        fatsConsumed={fatsToday}
-        entries={todaysMeals}
-        onAdd={addMeal}
-        onUpdate={updateMeal}
-        onRemove={removeMeal}
-      />
+      {showWidgetManager && (
+        <DashboardWidgetManager
+          hiddenWidgets={hiddenWidgets}
+          onToggle={toggleWidgetVisibility}
+          onClose={() => setShowWidgetManager(false)}
+          onSetDefault={saveCurrentLayoutAsDefault}
+          onResetDefault={applyDefaultLayout}
+          onShowAll={() => setHiddenWidgets([])}
+          defaultLayout={defaultDashboardLayout}
+        />
+      )}
+
+      {showOnboarding && (
+        <Modal title="Set your default goals" onClose={() => setShowOnboarding(false)}>
+          <div className="space-y-4">
+            <div style={{ color: T.muted, fontSize: 12 }}>
+              These defaults will make the app feel faster on every future check-in.
+            </div>
+            <div>
+              <Eyebrow>Daily calories</Eyebrow>
+              <Input type="number" value={onboardingGoals.caloriesGoal} onChange={e => setOnboardingGoals({ ...onboardingGoals, caloriesGoal: +e.target.value || 0 })} />
+            </div>
+            <div>
+              <Eyebrow>Protein goal (g)</Eyebrow>
+              <Input type="number" value={onboardingGoals.proteinGoal} onChange={e => setOnboardingGoals({ ...onboardingGoals, proteinGoal: +e.target.value || 0 })} />
+            </div>
+            <div>
+              <Eyebrow>Water goal (ml)</Eyebrow>
+              <Input type="number" value={onboardingGoals.waterGoal} onChange={e => setOnboardingGoals({ ...onboardingGoals, waterGoal: +e.target.value || 0 })} />
+            </div>
+            <div>
+              <Eyebrow>Steps goal</Eyebrow>
+              <Input type="number" value={onboardingGoals.stepsGoal} onChange={e => setOnboardingGoals({ ...onboardingGoals, stepsGoal: +e.target.value || 0 })} />
+            </div>
+            <PrimaryBtn color={T.gold} onClick={saveOnboarding} style={{ width: "100%", justifyContent: "center" }}>Save defaults</PrimaryBtn>
+          </div>
+        </Modal>
+      )}
 
       {showAddSteps && (
         <Modal title="Add steps" onClose={() => setShowAddSteps(false)}>
@@ -4971,6 +2817,8 @@ function Dashboard({ habits, setHabits, goals, tx, workouts, tasks, setTasks, jo
 
       {showEdit && (
         <DashboardEditModal profile={profile} setProfile={setProfile} schedule={schedule} setSchedule={setSchedule} vitals={vitals} setVitals={setVitals} onClose={() => setShowEdit(false)} />
+      )}
+        </>
       )}
     </div>
   );
@@ -5253,6 +3101,62 @@ function MacroBreakdownChart({ protein, carbs, fats }) {
 // days that had a logged workout vs. days that didn't, and weekday vs.
 // weekend calorie averages. Needs at least 2 days in each bucket before it
 // says anything, so it doesn't draw conclusions from noise.
+function computeWellnessScore(habits, journal, vitals, calorieLog, today) {
+  let score = 0, maxScore = 0;
+  
+  // Habit completion (max 30 points)
+  const activeHabits = habits.filter(h => !h.archived);
+  if (activeHabits.length > 0) {
+    const todayDone = activeHabits.filter(h => h.completions[today]).length;
+    score += (todayDone / activeHabits.length) * 30;
+    maxScore += 30;
+  }
+  
+  // Mood tracking (max 25 points)
+  const todayJournal = journal.find(j => j.date === today);
+  if (todayJournal && todayJournal.mood !== undefined) {
+    score += (todayJournal.mood / 4) * 25;  // mood is 0-4
+    maxScore += 25;
+  }
+  
+  // Sleep (max 20 points)
+  const sleepGoal = vitals.sleepGoal || 8;
+  const sleepHours = vitals.sleepHours || 0;
+  const sleepPct = Math.min(sleepHours / sleepGoal, 1);
+  score += sleepPct * 20;
+  maxScore += 20;
+  
+  // Nutrition (max 25 points)
+  const consumedToday = (calorieLog || []).filter(c => c.date === today).reduce((s, c) => s + c.calories, 0);
+  const calorieGoal = vitals.caloriesGoal || 2500;
+  const calorieVariance = Math.abs(consumedToday - calorieGoal) / calorieGoal;
+  const nutritionScore = Math.max(0, (1 - calorieVariance) * 25);
+  score += nutritionScore;
+  maxScore += 25;
+  
+  return maxScore > 0 ? Math.round((score / maxScore) * 100) : 0;
+}
+
+function WellnessCard({ habits, journal, vitals, calorieLog, today }) {
+  const wellness = useMemo(() => computeWellnessScore(habits, journal, vitals, calorieLog, today), [habits, journal, vitals, calorieLog, today]);
+  
+  let wellnessColor = T.coral;
+  if (wellness >= 75) wellnessColor = T.teal;
+  else if (wellness >= 50) wellnessColor = T.brass;
+  
+  return (
+    <Panel style={{ padding: 16 }}>
+      <div className="flex items-center justify-between">
+        <Eyebrow icon={Heart} color={wellnessColor}>Wellness Score</Eyebrow>
+        <div style={{ fontSize: 28, fontWeight: 700, color: wellnessColor, fontFamily: "JetBrains Mono, monospace" }}>{wellness}%</div>
+      </div>
+      <div style={{ fontSize: 12, color: T.muted, marginTop: 8 }}>
+        {wellness >= 75 ? "Great day! You're on track across all areas." : wellness >= 50 ? "Good progress — focus on the gaps." : "Room to improve — small actions matter."}
+      </div>
+    </Panel>
+  );
+}
+
 function computeNutritionInsights(calorieLog, workouts) {
   const dateTotals = {};
   calorieLog.forEach(c => {
@@ -5808,461 +3712,135 @@ function CommandPalette({ open, onClose, actions }) {
 
 /* ================= RELATIONSHIPS module ================= */
 
-const RELATIONSHIP_TYPES = [
-  { id: "Family", color: T.coral },
-  { id: "Friend", color: T.sky },
-  { id: "Partner", color: T.violet },
-  { id: "Colleague", color: T.brass },
-  { id: "Other", color: T.muted },
-];
-const relationshipColor = (r) => (RELATIONSHIP_TYPES.find(t => t.id === r) || RELATIONSHIP_TYPES[4]).color;
-
-function initialsFor(name) {
-  return name.trim().split(/\s+/).slice(0, 2).map(w => w[0]?.toUpperCase() || "").join("");
-}
-
-function nextOccurrenceFromDate(fullDateStr) {
-  if (!fullDateStr) return null;
-  const [, m, d] = fullDateStr.split("-");
-  const today = new Date(todayStr() + "T00:00:00");
-  let year = today.getFullYear();
-  let candidate = new Date(`${year}-${m}-${d}T00:00:00`);
-  if (candidate < today) { year += 1; candidate = new Date(`${year}-${m}-${d}T00:00:00`); }
-  const daysUntil = Math.round((candidate - today) / 86400000);
-  return { date: candidate.toISOString().slice(0, 10), daysUntil };
-}
-
-function ageTurning(birthDateStr) {
-  if (!birthDateStr) return null;
-  const birthYear = parseInt(birthDateStr.slice(0, 4), 10);
-  const next = nextOccurrenceFromDate(birthDateStr);
-  if (!next) return null;
-  return parseInt(next.date.slice(0, 4), 10) - birthYear;
-}
-
-function daysUntilColor(days) {
-  if (days <= 7) return T.coral;
-  if (days <= 30) return T.gold;
-  return T.muted;
-}
-
-function buildUpcomingDates(people) {
-  const items = [];
-  people.forEach(p => {
-    if (p.birthday) {
-      const next = nextOccurrenceFromDate(p.birthday);
-      if (next) items.push({ id: `bday-${p.id}`, personId: p.id, label: `${p.name}'s birthday${ageTurning(p.birthday) != null ? ` (turning ${ageTurning(p.birthday)})` : ""}`, date: next.date, daysUntil: next.daysUntil, icon: Cake, color: relationshipColor(p.relationship) });
-    }
-    (p.importantDates || []).forEach(d => {
-      const next = nextOccurrenceFromDate(d.date);
-      if (next) items.push({ id: `date-${d.id}`, personId: p.id, label: `${p.name}: ${d.label}`, date: next.date, daysUntil: next.daysUntil, icon: Calendar, color: relationshipColor(p.relationship) });
-    });
-  });
-  return items.sort((a, b) => a.daysUntil - b.daysUntil);
-}
-
-function daysSince(dateStr) {
-  if (!dateStr) return null;
-  return Math.round((new Date(todayStr() + "T00:00:00") - new Date(dateStr + "T00:00:00")) / 86400000);
-}
-
-function UpcomingDatesPanel({ people }) {
-  const upcoming = useMemo(() => buildUpcomingDates(people).filter(i => i.daysUntil <= 90).slice(0, 10), [people]);
-  return (
-    <Panel style={{ padding: 16 }}>
-      <Eyebrow icon={Cake} color={T.coral}>Upcoming Dates</Eyebrow>
-      {upcoming.length === 0 ? (
-        <div style={{ color: T.muted, fontSize: 12.5, marginTop: 6 }}>Nothing in the next 90 days.</div>
-      ) : (
-        <div className="space-y-2 mt-2">
-          {upcoming.map(i => {
-            const Icon = i.icon;
-            const color = daysUntilColor(i.daysUntil);
-            return (
-              <div key={i.id} className="flex items-center gap-2.5 text-sm">
-                <Icon size={13} color={i.color} style={{ flexShrink: 0 }} />
-                <span style={{ color: T.text, flex: 1 }}>{i.label}</span>
-                <span style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 11.5, color }}>
-                  {i.daysUntil === 0 ? "Today" : i.daysUntil === 1 ? "Tomorrow" : `${i.daysUntil}d`}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </Panel>
-  );
-}
-
-function GiftIdeaRow({ g, onToggle, onRemove }) {
-  return (
-    <div className="flex items-center gap-2 text-sm">
-      <button onClick={onToggle}>
-        {g.done ? <CheckCircle2 size={15} color={T.gold} /> : <Circle size={15} color={T.line} />}
-      </button>
-      <span style={{ color: g.done ? T.muted : T.text, textDecoration: g.done ? "line-through" : "none", flex: 1 }}>{g.text}</span>
-      <IconBtn title="Remove idea" danger onClick={onRemove}><Trash2 size={13} /></IconBtn>
-    </div>
-  );
-}
-
-function PersonDetailDrawer({ person, onClose, onUpdate, onDelete }) {
-  const [notes, setNotes] = useState(person.notes || "");
-  const [newGift, setNewGift] = useState("");
-  const [newDateLabel, setNewDateLabel] = useState("");
-  const [newDateValue, setNewDateValue] = useState("");
-
-  const color = relationshipColor(person.relationship);
-  const saveNotes = () => onUpdate(person.id, { notes });
-
-  const addGift = () => {
-    if (!newGift.trim()) return;
-    onUpdate(person.id, { giftIdeas: [...(person.giftIdeas || []), { id: uid(), text: newGift.trim(), done: false }] });
-    setNewGift("");
-  };
-  const toggleGift = (id) => onUpdate(person.id, { giftIdeas: (person.giftIdeas || []).map(g => g.id === id ? { ...g, done: !g.done } : g) });
-  const removeGift = (id) => onUpdate(person.id, { giftIdeas: (person.giftIdeas || []).filter(g => g.id !== id) });
-
-  const addDate = () => {
-    if (!newDateLabel.trim() || !newDateValue) return;
-    onUpdate(person.id, { importantDates: [...(person.importantDates || []), { id: uid(), label: newDateLabel.trim(), date: newDateValue }] });
-    setNewDateLabel(""); setNewDateValue("");
-  };
-  const removeDate = (id) => onUpdate(person.id, { importantDates: (person.importantDates || []).filter(d => d.id !== id) });
-
-  const markContacted = () => onUpdate(person.id, { lastContact: todayStr() });
-
-  return (
-    <div className="fixed inset-0 z-50 flex justify-end" style={{ background: "rgba(6,8,11,0.6)", backdropFilter: "blur(4px)" }} onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className="h-full w-full max-w-sm overflow-y-auto" style={{ background: T.surface2, borderLeft: `1px solid ${T.line}` }}>
-        <div className="flex items-center justify-between px-5 py-4" style={{ borderBottom: `1px solid ${T.line}` }}>
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold" style={{ background: color + "22", color }}>{initialsFor(person.name)}</div>
-            <div style={{ fontFamily: "Fraunces, serif", fontSize: 17, color: T.text }}>{person.name}</div>
-          </div>
-          <IconBtn title="Close" onClick={onClose}><X size={18} /></IconBtn>
-        </div>
-
-        <div className="p-5 space-y-5">
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <Eyebrow>Relationship</Eyebrow>
-              <Select value={person.relationship} onChange={e => onUpdate(person.id, { relationship: e.target.value })}>
-                {RELATIONSHIP_TYPES.map(t => <option key={t.id}>{t.id}</option>)}
-              </Select>
-            </div>
-            <div>
-              <Eyebrow icon={Cake}>Birthday</Eyebrow>
-              <Input type="date" value={person.birthday || ""} onChange={e => onUpdate(person.id, { birthday: e.target.value })} />
-            </div>
-          </div>
-
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <Eyebrow icon={Phone}>Staying in touch</Eyebrow>
-            </div>
-            <div className="flex items-center gap-3 text-sm mb-2">
-              <span style={{ color: T.muted }}>
-                {person.lastContact ? `Last contact: ${fmtDate(person.lastContact)} (${daysSince(person.lastContact)}d ago)` : "No contact logged yet"}
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <button onClick={markContacted} className="text-xs font-semibold px-2.5 py-1 rounded-full" style={{ background: T.teal + "22", color: T.teal }}>
-                Mark contacted today
-              </button>
-              <div className="flex items-center gap-1.5">
-                <span style={{ color: T.muted, fontSize: 11.5 }}>Remind every</span>
-                <Input type="number" value={person.contactFrequencyDays || ""} onChange={e => onUpdate(person.id, { contactFrequencyDays: parseInt(e.target.value, 10) || null })} style={{ width: 60 }} placeholder="days" />
-              </div>
-            </div>
-          </div>
-
-          <div>
-            <Eyebrow icon={Calendar}>Important dates</Eyebrow>
-            <div className="space-y-1.5 mb-2">
-              {(person.importantDates || []).map(d => (
-                <div key={d.id} className="flex items-center gap-2 text-sm">
-                  <span style={{ color: T.text, flex: 1 }}>{d.label}</span>
-                  <span style={{ color: T.muted, fontSize: 11.5 }}>{fmtDate(d.date)}</span>
-                  <IconBtn title="Remove date" danger onClick={() => removeDate(d.id)}><Trash2 size={13} /></IconBtn>
-                </div>
-              ))}
-              {(person.importantDates || []).length === 0 && <div style={{ color: T.muted, fontSize: 12.5 }}>Anniversaries, first-met day, etc.</div>}
-            </div>
-            <div className="flex gap-2">
-              <Input value={newDateLabel} onChange={e => setNewDateLabel(e.target.value)} placeholder="Label" style={{ flex: 2 }} />
-              <Input type="date" value={newDateValue} onChange={e => setNewDateValue(e.target.value)} style={{ flex: 1 }} />
-              <button onClick={addDate} className="px-3 rounded-lg" style={{ background: T.surface, color, border: `1px solid ${T.line}` }}><Plus size={16} /></button>
-            </div>
-          </div>
-
-          <div>
-            <Eyebrow icon={Gift}>Gift ideas</Eyebrow>
-            <div className="space-y-1.5 mb-2">
-              {(person.giftIdeas || []).map(g => (
-                <GiftIdeaRow key={g.id} g={g} onToggle={() => toggleGift(g.id)} onRemove={() => removeGift(g.id)} />
-              ))}
-              {(person.giftIdeas || []).length === 0 && <div style={{ color: T.muted, fontSize: 12.5 }}>Nothing saved yet.</div>}
-            </div>
-            <div className="flex gap-2">
-              <Input value={newGift} onChange={e => setNewGift(e.target.value)} placeholder="Add an idea…" onKeyDown={e => e.key === "Enter" && addGift()} />
-              <button onClick={addGift} className="px-3 rounded-lg" style={{ background: T.surface, color: T.gold, border: `1px solid ${T.line}` }}><Plus size={16} /></button>
-            </div>
-          </div>
-
-          <div>
-            <Eyebrow icon={AlignLeft}>Notes</Eyebrow>
-            <textarea
-              value={notes} onChange={e => setNotes(e.target.value)} onBlur={saveNotes} rows={4}
-              className="w-full px-3 py-2 rounded-lg text-sm outline-none resize-none"
-              style={{ background: T.surface, border: `1px solid ${T.line}`, color: T.text, fontFamily: "Inter, sans-serif" }}
-              placeholder="Likes, dislikes, things to remember…"
-            />
-          </div>
-
-          <button onClick={() => { onDelete(person.id); onClose(); }} className="flex items-center gap-2 text-sm font-medium" style={{ color: T.coral }}>
-            <Trash2 size={15} /> Remove person
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function PersonCard({ person, onUpdate, onDelete, onOpenDetail, onTogglePin }) {
-  const color = relationshipColor(person.relationship);
-  const nextDates = useMemo(() => buildUpcomingDates([person]), [person]);
-  const soonest = nextDates[0];
-  const pendingGifts = (person.giftIdeas || []).filter(g => !g.done).length;
-
-  const dSince = daysSince(person.lastContact);
-  const overdue = person.contactFrequencyDays && (dSince == null || dSince >= person.contactFrequencyDays);
-
-  return (
-    <Panel style={{ padding: 16 }}>
-      <div className="flex items-start justify-between">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold flex-shrink-0" style={{ background: color + "22", color }}>
-            {initialsFor(person.name)}
-          </div>
-          <div>
-            <button onClick={onOpenDetail} className="text-left">
-              <div style={{ fontFamily: "Fraunces, serif", fontSize: 16, color: T.text }}>{person.name}</div>
-            </button>
-            <div className="text-xs font-semibold uppercase tracking-widest" style={{ color }}>{person.relationship}</div>
-          </div>
-        </div>
-        <div className="flex items-center gap-0.5">
-          <IconBtn title={person.pinned ? "Unpin" : "Pin"} onClick={onTogglePin}>
-            <Star size={14} color={person.pinned ? T.gold : T.muted} fill={person.pinned ? T.gold : "none"} />
-          </IconBtn>
-          <IconBtn title="Remove" danger onClick={onDelete}><Trash2 size={14} /></IconBtn>
-        </div>
-      </div>
-
-      <div className="mt-3 space-y-1.5">
-        {soonest && (
-          <div className="flex items-center gap-1.5 text-xs" style={{ color: daysUntilColor(soonest.daysUntil) }}>
-            <Cake size={12} /> {soonest.label.replace(`${person.name}'s `, "").replace(`${person.name}: `, "")} — {soonest.daysUntil === 0 ? "today" : soonest.daysUntil === 1 ? "tomorrow" : `in ${soonest.daysUntil}d`}
-          </div>
-        )}
-        {overdue && (
-          <div className="flex items-center gap-1.5 text-xs" style={{ color: T.coral }}>
-            <Phone size={12} /> Reach out — {dSince != null ? `it's been ${dSince}d` : "no contact logged yet"}
-          </div>
-        )}
-        {pendingGifts > 0 && (
-          <div className="flex items-center gap-1.5 text-xs" style={{ color: T.gold }}>
-            <Gift size={12} /> {pendingGifts} gift idea{pendingGifts === 1 ? "" : "s"} saved
-          </div>
-        )}
-      </div>
-
-      <button onClick={onOpenDetail} className="mt-3 text-xs font-semibold" style={{ color: T.muted }}>View details →</button>
-    </Panel>
-  );
-}
-
-function RelationshipsModule({ people, setPeople }) {
+function TravelModule({ trips, setTrips, journeyData, setJourneyData }) {
+  const [view, setView] = useState("rides");
   const [showAdd, setShowAdd] = useState(false);
-  const [name, setName] = useState("");
-  const [relationship, setRelationship] = useState("Friend");
-  const [birthday, setBirthday] = useState("");
-  const [filter, setFilter] = useState("all");
-  const [detailId, setDetailId] = useState(null);
+  const [editingRideId, setEditingRideId] = useState(null);
+  const [showVehicle, setShowVehicle] = useState(false);
+  const [showClub, setShowClub] = useState(false);
+  const [liveLocation, setLiveLocation] = useState(null);
+  const locationWatchRef = useRef(null);
+  const [form, setForm] = useState({ title: "", startLocation: "", destination: "", route: "", destinations: [], startDate: todayStr(), endDate: "", notes: "", youtubeUrl: "", photoUrl: "", rideType: "bike", tripType: "solo", vehicleId: "", distance: "", participants: "", visibility: "private" });
+  const [vehicleForm, setVehicleForm] = useState({ name: "", type: "bike", details: "" });
+  const [clubForm, setClubForm] = useState({ name: "", description: "", photo: "", visibility: "private" });
+  const [memoryForm, setMemoryForm] = useState({ title: "", story: "", photoUrl: "", visibility: "private", tripId: "" });
+  const vehicles = Array.isArray(journeyData?.vehicles) ? journeyData.vehicles : [];
+  const clubs = Array.isArray(journeyData?.clubs) ? journeyData.clubs : [];
+  const updateJourneyData = (updates) => setJourneyData(prev => ({ ...(prev || {}), ...updates }));
 
-  const addPerson = () => {
-    if (!name.trim()) return;
-    setPeople([{
-      id: uid(), name: name.trim(), relationship, birthday, pinned: false,
-      lastContact: "", contactFrequencyDays: null, importantDates: [], giftIdeas: [], notes: "",
-    }, ...people]);
-    setName(""); setBirthday(""); setRelationship("Friend"); setShowAdd(false);
-  };
+  useEffect(() => () => { if (locationWatchRef.current != null) navigator.geolocation?.clearWatch(locationWatchRef.current); }, []);
 
-  const updatePerson = (id, updates) => setPeople(people.map(p => p.id === id ? { ...p, ...updates } : p));
-  const removePerson = (id) => { setPeople(people.filter(p => p.id !== id)); if (detailId === id) setDetailId(null); };
-  const togglePin = (id) => setPeople(people.map(p => p.id === id ? { ...p, pinned: !p.pinned } : p));
-
-  const visible = people
-    .filter(p => filter === "all" || p.relationship === filter)
-    .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
-
-  const stats = useMemo(() => {
-    const upcoming30 = buildUpcomingDates(people).filter(i => i.daysUntil <= 30).length;
-    const overdueCount = people.filter(p => {
-      if (!p.contactFrequencyDays) return false;
-      const d = daysSince(p.lastContact);
-      return d == null || d >= p.contactFrequencyDays;
-    }).length;
-    const giftCount = people.reduce((s, p) => s + (p.giftIdeas || []).filter(g => !g.done).length, 0);
-    return { total: people.length, upcoming30, overdueCount, giftCount };
-  }, [people]);
-
-  const detailPerson = people.find(p => p.id === detailId);
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between flex-wrap gap-3">
-        <div>
-          <Eyebrow color={T.coral}>Staying Connected</Eyebrow>
-          <h2 style={{ fontFamily: "Fraunces, serif", fontSize: 26, color: T.text }}>Relationships</h2>
-        </div>
-        <PrimaryBtn color={T.coral} onClick={() => setShowAdd(true)}><Plus size={16} /> Add person</PrimaryBtn>
-      </div>
-
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow>People</Eyebrow>
-          <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 22, color: T.text }}>{stats.total}</div>
-        </Panel>
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow color={T.gold}>Next 30 days</Eyebrow>
-          <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 22, color: T.gold }}>{stats.upcoming30}</div>
-        </Panel>
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow color={T.coral}>Reach out</Eyebrow>
-          <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 22, color: T.coral }}>{stats.overdueCount}</div>
-        </Panel>
-        <Panel style={{ padding: 16 }}>
-          <Eyebrow color={T.violet}>Gift ideas</Eyebrow>
-          <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 22, color: T.violet }}>{stats.giftCount}</div>
-        </Panel>
-      </div>
-
-      <UpcomingDatesPanel people={people} />
-
-      <div className="flex flex-wrap gap-2">
-        {[{ id: "all", label: "All" }, ...RELATIONSHIP_TYPES].map(f => {
-          const active = filter === f.id;
-          const color = f.color || T.muted;
-          return (
-            <button key={f.id} onClick={() => setFilter(f.id)}
-              className="px-3 py-1.5 rounded-full text-xs font-semibold"
-              style={{ background: active ? color + "22" : T.surface2, color: active ? color : T.muted, border: `1px solid ${active ? color : T.line}` }}>
-              {f.label || f.id}
-            </button>
-          );
-        })}
-      </div>
-
-      <div className="grid md:grid-cols-2 gap-4">
-        {visible.map(p => (
-          <PersonCard
-            key={p.id} person={p}
-            onUpdate={(updates) => updatePerson(p.id, updates)}
-            onDelete={() => removePerson(p.id)}
-            onOpenDetail={() => setDetailId(p.id)}
-            onTogglePin={() => togglePin(p.id)}
-          />
-        ))}
-        {visible.length === 0 && (
-          <div className="col-span-2 text-center py-10" style={{ color: T.muted }}>
-            {people.length === 0 ? "No one added yet — start with the people who matter most." : "No one matches this filter."}
-          </div>
-        )}
-      </div>
-
-      {showAdd && (
-        <Modal title="Add person" onClose={() => setShowAdd(false)}>
-          <div className="space-y-3">
-            <div>
-              <Eyebrow>Name</Eyebrow>
-              <Input autoFocus value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Priya Sharma" onKeyDown={e => e.key === "Enter" && addPerson()} />
-            </div>
-            <div>
-              <Eyebrow>Relationship</Eyebrow>
-              <Select value={relationship} onChange={e => setRelationship(e.target.value)}>
-                {RELATIONSHIP_TYPES.map(t => <option key={t.id}>{t.id}</option>)}
-              </Select>
-            </div>
-            <div>
-              <Eyebrow icon={Cake}>Birthday (optional)</Eyebrow>
-              <Input type="date" value={birthday} onChange={e => setBirthday(e.target.value)} />
-            </div>
-            <PrimaryBtn color={T.coral} onClick={addPerson} style={{ width: "100%", justifyContent: "center" }}>Add person</PrimaryBtn>
-          </div>
-        </Modal>
-      )}
-
-      {detailPerson && (
-        <PersonDetailDrawer person={detailPerson} onClose={() => setDetailId(null)} onUpdate={updatePerson} onDelete={removePerson} />
-      )}
-    </div>
-  );
-}
-
-function extractYouTubeId(url) {
-  if (!url) return null;
-  const m = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/);
-  return m ? m[1] : null;
-}
-
-function TravelModule({ trips, setTrips }) {
-  const [showAdd, setShowAdd] = useState(false);
-  const [form, setForm] = useState({ title: "", destination: "", startDate: "", endDate: "", notes: "", youtubeUrl: "" });
-
-  const addTrip = () => {
+  const saveTrip = () => {
     if (!form.title.trim() || !form.destination.trim()) return;
-    const nextTrip = { id: uid(), title: form.title.trim(), destination: form.destination.trim(), startDate: form.startDate, endDate: form.endDate, notes: form.notes.trim(), youtubeUrl: form.youtubeUrl.trim(), createdAt: todayStr() };
-    setTrips(prev => [nextTrip, ...(Array.isArray(prev) ? prev : [])]);
-    setForm({ title: "", destination: "", startDate: "", endDate: "", notes: "", youtubeUrl: "" });
+    const updates = { title: form.title.trim(), startLocation: form.startLocation.trim(), destination: form.destination.trim(), route: form.route.trim(), destinations: form.destinations, startDate: form.startDate, endDate: form.endDate, notes: form.notes.trim(), youtubeUrl: form.youtubeUrl.trim(), photoUrl: form.photoUrl, rideType: form.rideType, tripType: form.tripType, vehicleId: form.vehicleId, distance: Number(form.distance) || 0, participants: form.participants.split(",").map(p => p.trim()).filter(Boolean), visibility: form.visibility };
+    if (editingRideId) setTrips(prev => prev.map(trip => trip.id === editingRideId ? { ...trip, ...updates } : trip));
+    else setTrips(prev => [{ id: uid(), ...updates, snapshots: [], createdAt: todayStr() }, ...(Array.isArray(prev) ? prev : [])]);
+    setForm({ title: "", startLocation: "", destination: "", route: "", destinations: [], startDate: todayStr(), endDate: "", notes: "", youtubeUrl: "", photoUrl: "", rideType: "bike", tripType: "solo", vehicleId: "", distance: "", participants: "", visibility: "private" });
+    setEditingRideId(null);
     setShowAdd(false);
   };
+  const editRide = (trip) => { setEditingRideId(trip.id); setForm({ title: trip.title || "", startLocation: trip.startLocation || "", destination: trip.destination || "", route: trip.route || "", destinations: trip.destinations || [], startDate: trip.startDate || todayStr(), endDate: trip.endDate || "", notes: trip.notes || "", youtubeUrl: trip.youtubeUrl || "", photoUrl: trip.photoUrl || "", rideType: trip.rideType || "bike", tripType: trip.tripType || "solo", vehicleId: trip.vehicleId || "", distance: trip.distance || "", participants: (trip.participants || []).join(", "), visibility: trip.visibility || "private" }); setShowAdd(true); };
+  const addDestination = () => setForm(previous => ({ ...previous, destinations: [...previous.destinations, { id: uid(), label: "", date: previous.startDate || todayStr(), caption: "" }] }));
+  const updateDestination = (id, updates) => setForm(previous => ({ ...previous, destinations: previous.destinations.map(destination => destination.id === id ? { ...destination, ...updates } : destination) }));
+  const removeDestination = (id) => { const related = rideTrips.find(ride => ride.id === editingRideId)?.snapshots?.filter(snapshot => snapshot.destinationId === id) || []; if (related.length && !window.confirm("Remove this destination and its related snapshots?")) return; if (related.length && editingRideId) setTrips(previous => previous.map(ride => ride.id === editingRideId ? { ...ride, snapshots: (ride.snapshots || []).filter(snapshot => snapshot.destinationId !== id) } : ride)); setForm(previous => ({ ...previous, destinations: previous.destinations.filter(item => item.id !== id) })); };
+  const moveDestination = (index, direction) => setForm(previous => { const next = [...previous.destinations]; const target = index + direction; if (target < 0 || target >= next.length) return previous; [next[index], next[target]] = [next[target], next[index]]; return { ...previous, destinations: next }; });
+  const readPhotoFile = (event, key, setter) => {
+    const file = event.target.files?.[0];
+    if (!file || !file.type.startsWith("image/")) return;
+    const reader = new FileReader();
+    reader.onload = () => setter(previous => ({ ...previous, [key]: reader.result }));
+    reader.readAsDataURL(file);
+  };
+
+  const addVehicle = () => {
+    if (!vehicleForm.name.trim()) return;
+    updateJourneyData({ vehicles: [{ id: uid(), name: vehicleForm.name.trim(), type: vehicleForm.type, details: vehicleForm.details.trim() }, ...vehicles] });
+    setVehicleForm({ name: "", type: "bike", details: "" }); setShowVehicle(false);
+  };
+  const addClub = () => {
+    if (!clubForm.name.trim()) return;
+    updateJourneyData({ clubs: [{ id: uid(), name: clubForm.name.trim(), description: clubForm.description.trim(), photo: clubForm.photo, visibility: clubForm.visibility, members: [], links: [], posts: [] }, ...clubs] });
+    setClubForm({ name: "", description: "", photo: "", visibility: "private" }); setShowClub(false);
+  };
+  const addMemory = () => {
+    if (!memoryForm.title.trim() || !memoryForm.story.trim()) return;
+    setTrips(prev => [{ id: uid(), memory: true, title: memoryForm.title.trim(), notes: memoryForm.story.trim(), photoUrl: memoryForm.photoUrl.trim(), visibility: memoryForm.visibility, tripId: memoryForm.tripId, createdAt: todayStr() }, ...(Array.isArray(prev) ? prev : [])]);
+    setMemoryForm({ title: "", story: "", photoUrl: "", visibility: "private", tripId: "" });
+  };
+  const startLocation = () => {
+    if (!navigator.geolocation) return;
+    if (locationWatchRef.current != null) { navigator.geolocation.clearWatch(locationWatchRef.current); locationWatchRef.current = null; setLiveLocation(null); return; }
+    const watchId = navigator.geolocation.watchPosition(position => setLiveLocation({ watchId, latitude: position.coords.latitude, longitude: position.coords.longitude }), () => setLiveLocation({ error: "Location unavailable" }));
+    locationWatchRef.current = watchId;
+    setLiveLocation({ watchId, loading: true });
+  };
+  const rideTrips = trips.filter(t => !t.memory);
+  const memories = trips.filter(t => t.memory);
+  const totalDistance = rideTrips.reduce((sum, ride) => sum + (Number(ride.distance) || 0), 0);
+  const vehicleName = (id) => vehicles.find(v => v.id === id)?.name || "No vehicle";
+  const RideIcon = (type) => type === "car" ? Car : Bike;
+  const tripTypes = ["solo", "family", "couple", "group", "business", "other"];
+  const tripTypeLabel = (type) => type ? `${type.charAt(0).toUpperCase()}${type.slice(1)}` : "Solo";
+  const tripTypeCount = (type) => rideTrips.filter(ride => (tripTypes.includes(ride.tripType) ? ride.tripType : "other") === type).length;
 
   const removeTrip = (id) => setTrips(prev => (Array.isArray(prev) ? prev.filter(t => t.id !== id) : []));
+  const updateTrip = (id, updates) => setTrips(prev => prev.map(trip => trip.id === id ? { ...trip, ...updates } : trip));
 
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
           <Eyebrow color={T.violet}>Trips & memories</Eyebrow>
-          <h2 style={{ fontFamily: "Fraunces, serif", fontSize: 26, color: T.text }}>Travel</h2>
+          <h2 style={{ fontFamily: "Fraunces, serif", fontSize: 26, color: T.text }}>Journey</h2>
         </div>
-        <PrimaryBtn color={T.violet} onClick={() => setShowAdd(true)}><Plus size={16} /> Add trip</PrimaryBtn>
+        <div className="flex gap-2 flex-wrap">
+          <PrimaryBtn color={T.violet} onClick={() => setShowAdd(true)}><Plus size={16} /> Add ride</PrimaryBtn>
+          <button onClick={() => setView("garage")} className="px-3 py-2 rounded-lg text-sm" style={{ color: T.violet, border: `1px solid ${T.line}`, background: T.surface2 }}>Garage</button>
+        </div>
       </div>
 
-      {trips.length === 0 ? (
+      <JourneyOverview rides={rideTrips} totalDistance={totalDistance} vehicleName={vehicleName} onOpenLogbook={() => setView("rides")} onOpenMemories={() => setView("memories")} />
+
+      <div className="flex flex-wrap gap-2">
+        {[{ id: "rides", label: "Ride history" }, { id: "memories", label: "Memories" }, { id: "garage", label: "Garage" }].map(item => (
+          <button key={item.id} onClick={() => setView(item.id)} className="px-3 py-1.5 rounded-full text-xs font-semibold" style={{ background: view === item.id ? T.violet + "22" : T.surface2, color: view === item.id ? T.violet : T.muted, border: `1px solid ${view === item.id ? T.violet : T.line}` }}>{item.label}</button>
+        ))}
+      </div>
+
+      {view === "rides" && <>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          {[{ label: "Rides", value: rideTrips.length }, { label: "Distance", value: `${totalDistance} km` }, { label: "Bike rides", value: rideTrips.filter(r => r.rideType === "bike").length }, { label: "Car rides", value: rideTrips.filter(r => r.rideType === "car").length }].map(stat => <Panel key={stat.label} style={{ padding: 14 }}><Eyebrow>{stat.label}</Eyebrow><div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 20, color: T.text }}>{stat.value}</div></Panel>)}
+        </div>
+        <Panel style={{ padding: 14 }}><Eyebrow>Trip Types</Eyebrow><div className="flex flex-wrap gap-x-5 gap-y-2 mt-2">{tripTypes.map(type => <div key={type} className="text-xs" style={{ color: T.muted }}>{tripTypeLabel(type)} <span style={{ color: T.text, fontFamily: "JetBrains Mono, monospace" }}>{tripTypeCount(type)}</span></div>)}</div></Panel>
+        <Panel style={{ padding: 14 }}>
+          <div className="flex items-center justify-between gap-3 flex-wrap"><Eyebrow icon={Navigation}>Live location</Eyebrow><button onClick={startLocation} className="text-xs font-semibold px-2.5 py-1 rounded-full" style={{ background: liveLocation?.watchId != null ? T.coral + "22" : T.teal + "22", color: liveLocation?.watchId != null ? T.coral : T.teal }}>{liveLocation?.watchId != null ? "Stop sharing" : "Start location"}</button></div>
+          <div className="text-xs mt-1" style={{ color: T.muted }}>{liveLocation?.latitude ? `${liveLocation.latitude.toFixed(5)}, ${liveLocation.longitude.toFixed(5)}` : liveLocation?.error || "Use this for a basic live position check-in while riding."}</div>
+        </Panel>
+      </>}
+
+      {view === "rides" && (rideTrips.length === 0 ? (
         <Panel style={{ padding: 18 }}>
           <div style={{ color: T.muted }}>No trips yet. Add your next adventure and keep the memories close.</div>
         </Panel>
       ) : (
         <div className="grid md:grid-cols-2 gap-4">
-          {trips.map(trip => {
+          {rideTrips.map(trip => {
             const ytId = extractYouTubeId(trip.youtubeUrl);
+            const RideMark = RideIcon(trip.rideType);
             return (
               <Panel key={trip.id} style={{ padding: 18 }}>
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2 mb-1">
                       <div className="w-8 h-8 rounded-full flex items-center justify-center" style={{ background: T.violet + "22", color: T.violet }}>
-                        <Plane size={16} />
+                        <RideMark size={16} />
                       </div>
                       <div style={{ fontFamily: "Fraunces, serif", fontSize: 18, color: T.text }}>{trip.title}</div>
                     </div>
                     <div className="text-sm" style={{ color: T.muted }}>{trip.destination}</div>
+                    <div className="text-xs mt-1" style={{ color: T.violet }}>{trip.rideType === "car" ? "Car" : trip.rideType === "other" ? "Other vehicle" : "Bike"} · {tripTypeLabel(trip.tripType)} · {vehicleName(trip.vehicleId)} · {trip.visibility === "public" ? "Public" : "Private"}</div>
                   </div>
-                  <IconBtn title="Remove trip" danger onClick={() => removeTrip(trip.id)}><Trash2 size={15} /></IconBtn>
+                  <div className="flex gap-1"><IconBtn title="Edit ride" onClick={() => editRide(trip)}><Edit3 size={14} /></IconBtn><IconBtn title="Remove trip" danger onClick={() => removeTrip(trip.id)}><Trash2 size={15} /></IconBtn></div>
                 </div>
 
                 <div className="mt-3 space-y-2 text-sm">
@@ -6271,7 +3849,12 @@ function TravelModule({ trips, setTrips }) {
                       <Calendar size={14} /> {trip.startDate || "—"}{trip.startDate && trip.endDate ? " → " : ""}{trip.endDate || ""}
                     </div>
                   )}
+                  {(trip.startLocation || trip.route) && <div className="text-xs" style={{ color: T.muted }}>{trip.startLocation ? `From ${trip.startLocation}` : ""}{trip.startLocation && trip.route ? " · " : ""}{trip.route ? `Route: ${trip.route}` : ""}</div>}
+                  <JourneyRouteMap destinations={trip.destinations} />
+                  <JourneyDestinationTimeline trip={trip} updateTrip={(updates) => updateTrip(trip.id, updates)} />
                   {trip.notes && <div style={{ color: T.muted }}>{trip.notes}</div>}
+                  {trip.distance > 0 && <div style={{ color: T.text }}>{trip.distance} km · {(trip.participants || []).join(", ") || "Solo ride"}</div>}
+                  <JourneySnapshots trip={trip} updateTrip={(updates) => updateTrip(trip.id, updates)} />
                   {ytId && (
                     <div className="mt-2 overflow-hidden rounded-xl" style={{ border: `1px solid ${T.line}` }}>
                       <iframe
@@ -6289,19 +3872,35 @@ function TravelModule({ trips, setTrips }) {
             );
           })}
         </div>
-      )}
+      ))}
+
+      {false && view === "memories" && <Panel style={{ padding: 18 }}><div className="flex items-center justify-between gap-3 mb-3"><Eyebrow icon={Camera}>Public & private memories</Eyebrow><button onClick={() => setMemoryForm(prev => ({ ...prev, open: !prev.open }))} className="text-xs font-semibold" style={{ color: T.violet }}><Plus size={14} /> Add memory</button></div>{memoryForm.open && <div className="space-y-2 mb-4"><Input value={memoryForm.title} onChange={e => setMemoryForm({ ...memoryForm, title: e.target.value })} placeholder="Memory title" /><textarea value={memoryForm.story} onChange={e => setMemoryForm({ ...memoryForm, story: e.target.value })} rows={3} className="w-full px-3 py-2 rounded-lg text-sm outline-none resize-none" style={{ background: T.surface, border: `1px solid ${T.line}`, color: T.text }} placeholder="Write the trip story" /><Input value={memoryForm.photoUrl} onChange={e => setMemoryForm({ ...memoryForm, photoUrl: e.target.value })} placeholder="Photo URL (optional)" /><input type="file" accept="image/*" onChange={e => readPhotoFile(e, "photoUrl", setMemoryForm)} className="w-full text-xs" style={{ color: T.muted }} /><Select value={memoryForm.visibility} onChange={e => setMemoryForm({ ...memoryForm, visibility: e.target.value })}><option value="private">Private</option><option value="public">Public</option></Select><button onClick={addMemory} className="text-xs font-semibold" style={{ color: T.violet }}>Save memory</button></div>}{memories.length === 0 ? <div style={{ color: T.muted }}>No memories yet.</div> : <div className="space-y-3">{memories.map(memory => <div key={memory.id} className="flex gap-3"><div className="w-16 h-16 rounded-lg flex items-center justify-center flex-shrink-0" style={{ background: T.violet + "18", color: T.violet }}>{memory.photoUrl ? <img src={memory.photoUrl} alt="" className="w-full h-full object-cover rounded-lg" /> : <Camera size={18} />}</div><div><div className="text-sm font-semibold" style={{ color: T.text }}>{memory.title}</div><div className="text-xs" style={{ color: T.muted }}>{memory.notes}</div><div className="text-xs mt-1" style={{ color: T.violet }}>{memory.visibility === "public" ? "Public" : "Private"}</div></div></div>)}</div>}</Panel>}
+
+      {view === "memories" && <><JourneyVisualMemories rides={rideTrips} onEditRide={editRide} /><MemoryFeed trips={trips} setTrips={setTrips} readPhotoFile={readPhotoFile} /></>}
+
+      {false && view === "clubs" && <Panel style={{ padding: 18 }}><div className="flex items-center justify-between mb-3"><Eyebrow icon={Users}>Ride clubs</Eyebrow><button onClick={() => setShowClub(true)} className="text-xs font-semibold" style={{ color: T.violet }}><Plus size={14} /> Add club</button></div>{clubs.length === 0 ? <div style={{ color: T.muted }}>No clubs yet. Add a club for group rides.</div> : <div className="space-y-2">{clubs.map(club => <div key={club.id}><div className="text-sm font-semibold" style={{ color: T.text }}>{club.name}</div><div className="text-xs" style={{ color: T.muted }}>{club.description || "Group ride club"}</div></div>)}</div>}</Panel>}
+
+      {view === "garage" && <VehicleFeed vehicles={vehicles} updateJourneyData={updateJourneyData} readPhotoFile={readPhotoFile} />}
 
       {showAdd && (
-        <Modal title="Add trip" onClose={() => setShowAdd(false)}>
+        <Modal title={editingRideId ? "Edit ride" : "Add ride"} onClose={() => { setShowAdd(false); setEditingRideId(null); }}>
           <div className="space-y-3">
             <div>
-              <Eyebrow>Trip title</Eyebrow>
-              <Input autoFocus value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} placeholder="e.g. Tokyo Spring" onKeyDown={e => e.key === "Enter" && addTrip()} />
+              <Eyebrow>Ride title</Eyebrow>
+              <Input autoFocus value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} placeholder="e.g. Sunday coastal ride" onKeyDown={e => e.key === "Enter" && saveTrip()} />
             </div>
             <div>
-              <Eyebrow>Destination</Eyebrow>
+              <Eyebrow>Route or destination</Eyebrow>
               <Input value={form.destination} onChange={e => setForm({ ...form, destination: e.target.value })} placeholder="e.g. Kyoto, Japan" />
             </div>
+            <div className="grid sm:grid-cols-2 gap-3"><Input value={form.startLocation} onChange={e => setForm({ ...form, startLocation: e.target.value })} placeholder="Start location" /><Input value={form.route} onChange={e => setForm({ ...form, route: e.target.value })} placeholder="Route or location details" /></div>
+            <div><div className="flex items-center justify-between"><Eyebrow icon={MapPin}>Destinations</Eyebrow><button onClick={addDestination} className="text-xs font-semibold" style={{ color: T.violet }}><Plus size={14} /> Add destination</button></div><div className="space-y-2">{form.destinations.map((destination, index) => <div key={destination.id} className="grid grid-cols-[auto_1fr_1fr_auto_auto_auto] items-center gap-2"><span className="text-xs" style={{ color: T.muted }}>{index + 1}</span><Input value={destination.label} onChange={e => updateDestination(destination.id, { label: e.target.value })} placeholder="e.g. Palakkad, Kerala" /><Input value={destination.stateCountry || ""} onChange={e => updateDestination(destination.id, { stateCountry: e.target.value })} placeholder="State / country" /><Input type="number" min="0" value={destination.distance || ""} onChange={e => updateDestination(destination.id, { distance: e.target.value })} placeholder="km" /><IconBtn title="Move destination up" onClick={() => moveDestination(index, -1)} disabled={index === 0}><ChevronLeft size={14} /></IconBtn><IconBtn title="Move destination down" onClick={() => moveDestination(index, 1)} disabled={index === form.destinations.length - 1}><ChevronRight size={14} /></IconBtn><IconBtn title="Remove destination" danger onClick={() => removeDestination(destination.id)}><Trash2 size={13} /></IconBtn></div>)}</div></div>
+            <JourneyRouteMap destinations={form.destinations} />
+            <div className="grid sm:grid-cols-2 gap-3">
+              <div><Eyebrow>Vehicle type</Eyebrow><Select value={form.rideType} onChange={e => setForm({ ...form, rideType: e.target.value })}><option value="bike">Bike</option><option value="car">Car</option><option value="other">Other</option></Select></div>
+              <div><Eyebrow>Vehicle</Eyebrow><Select value={form.vehicleId} onChange={e => setForm({ ...form, vehicleId: e.target.value })}><option value="">No vehicle selected</option>{vehicles.map(vehicle => <option key={vehicle.id} value={vehicle.id}>{vehicle.name}</option>)}</Select></div>
+            </div>
+            <div><Eyebrow>Trip type</Eyebrow><Select value={form.tripType} onChange={e => setForm({ ...form, tripType: e.target.value })}><option value="solo">Solo</option><option value="family">Family</option><option value="couple">Couple</option><option value="group">Group</option><option value="business">Business</option><option value="other">Other</option></Select></div>
             <div className="grid sm:grid-cols-2 gap-3">
               <div>
                 <Eyebrow>Start date</Eyebrow>
@@ -6312,42 +3911,48 @@ function TravelModule({ trips, setTrips }) {
                 <Input type="date" value={form.endDate} onChange={e => setForm({ ...form, endDate: e.target.value })} />
               </div>
             </div>
+            <div className="grid sm:grid-cols-2 gap-3"><div><Eyebrow>Distance (km)</Eyebrow><Input type="number" min="0" value={form.distance} onChange={e => setForm({ ...form, distance: e.target.value })} placeholder="0" /></div><div><Eyebrow>Visibility</Eyebrow><Select value={form.visibility} onChange={e => setForm({ ...form, visibility: e.target.value })}><option value="private">Private</option><option value="public">Public</option></Select></div></div>
+            <div><Eyebrow icon={Users}>Participants</Eyebrow><Input value={form.participants} onChange={e => setForm({ ...form, participants: e.target.value })} placeholder="Names separated by commas" /></div>
             <div>
               <Eyebrow>Notes</Eyebrow>
               <Input value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} placeholder="Highlights, plans, or memories" />
             </div>
+            <div><Eyebrow icon={Camera}>Ride photo</Eyebrow><Input value={form.photoUrl.startsWith("data:") ? "Photo selected" : form.photoUrl} onChange={e => setForm({ ...form, photoUrl: e.target.value })} placeholder="Photo URL (optional)" /><input type="file" accept="image/*" onChange={e => readPhotoFile(e, "photoUrl", setForm)} className="w-full text-xs mt-2" style={{ color: T.muted }} /></div>
             <div>
               <Eyebrow icon={Video}>YouTube link</Eyebrow>
               <Input value={form.youtubeUrl} onChange={e => setForm({ ...form, youtubeUrl: e.target.value })} placeholder="Optional" />
             </div>
-            <PrimaryBtn color={T.violet} onClick={addTrip} style={{ width: "100%", justifyContent: "center" }}>Save trip</PrimaryBtn>
+            <PrimaryBtn color={T.violet} onClick={saveTrip} style={{ width: "100%", justifyContent: "center" }}>{editingRideId ? "Save changes" : "Save trip"}</PrimaryBtn>
           </div>
         </Modal>
       )}
+
+      {showVehicle && <Modal title="Add vehicle" onClose={() => setShowVehicle(false)}><div className="space-y-3"><div><Eyebrow>Vehicle name</Eyebrow><Input autoFocus value={vehicleForm.name} onChange={e => setVehicleForm({ ...vehicleForm, name: e.target.value })} placeholder="e.g. Blue Trek" /></div><div><Eyebrow>Type</Eyebrow><Select value={vehicleForm.type} onChange={e => setVehicleForm({ ...vehicleForm, type: e.target.value })}><option value="bike">Bike</option><option value="car">Car</option></Select></div><div><Eyebrow>Details</Eyebrow><Input value={vehicleForm.details} onChange={e => setVehicleForm({ ...vehicleForm, details: e.target.value })} placeholder="Model, color, or registration" /></div><PrimaryBtn color={T.violet} onClick={addVehicle} style={{ width: "100%", justifyContent: "center" }}>Save vehicle</PrimaryBtn>{vehicles.length > 0 && <div className="space-y-2 pt-2">{vehicles.map(vehicle => <div key={vehicle.id} className="flex items-center justify-between text-sm" style={{ color: T.text }}><span>{vehicle.name} <span style={{ color: T.muted }}>({vehicle.type})</span></span><IconBtn title="Remove vehicle" danger onClick={() => updateJourneyData({ vehicles: vehicles.filter(v => v.id !== vehicle.id) })}><Trash2 size={13} /></IconBtn></div>)}</div>}</div></Modal>}
+      {showClub && <Modal title="Add club" onClose={() => setShowClub(false)}><div className="space-y-3"><div><Eyebrow>Club name</Eyebrow><Input autoFocus value={clubForm.name} onChange={e => setClubForm({ ...clubForm, name: e.target.value })} placeholder="e.g. Weekend Riders" /></div><div><Eyebrow>Description</Eyebrow><Input value={clubForm.description} onChange={e => setClubForm({ ...clubForm, description: e.target.value })} placeholder="What kind of rides?" /></div><div><Eyebrow>Club logo or photo</Eyebrow><Input value={clubForm.photo?.startsWith("data:") ? "Photo selected" : (clubForm.photo || "")} onChange={e => setClubForm({ ...clubForm, photo: e.target.value })} placeholder="Photo URL (optional)" /><input type="file" accept="image/*" onChange={e => readPhotoFile(e, "photo", setClubForm)} className="w-full text-xs mt-2" style={{ color: T.muted }} /></div><Select value={clubForm.visibility || "private"} onChange={e => setClubForm({ ...clubForm, visibility: e.target.value })}><option value="private">Private</option><option value="public">Public</option></Select><PrimaryBtn color={T.violet} onClick={addClub} style={{ width: "100%", justifyContent: "center" }}>Save club</PrimaryBtn></div></Modal>}
     </div>
   );
 }
 
 const NAV = [
   { id: "dashboard", label: "Dashboard", icon: LayoutGrid, color: T.brass },
+  { id: "earn", label: "Earn", icon: BriefcaseBusiness, color: T.teal },
   { id: "habits", label: "Habits", icon: Flame, color: T.brass },
   { id: "tasks", label: "Tasks", icon: ListTodo, color: T.sky },
   { id: "goals", label: "Goals", icon: Target, color: T.violet },
   { id: "finance", label: "Finance", icon: Wallet, color: T.teal },
-  { id: "fitness", label: "Fitness", icon: Dumbbell, color: T.coral },
   { id: "nutrition", label: "Nutrition", icon: Utensils, color: T.gold },
-  { id: "calendar", label: "Calendar", icon: Calendar, color: T.violet },
   { id: "learning", label: "Learning", icon: GraduationCap, color: T.violet },
-  { id: "relationships", label: "Relationships", icon: Users, color: T.coral },
-  { id: "travel", label: "Travel", icon: Luggage, color: T.violet },
+  { id: "relationships", label: "Network", icon: Users, color: T.coral },
+  { id: "memories", label: "Memories", icon: Route, color: T.violet },
   { id: "journal", label: "Journal", icon: BookOpen, color: T.gold },
 ];
 
 const SETTINGS_NAV = { id: "settings", label: "Settings", icon: Settings2, color: T.muted };
 
-function LifeOSApp() {
+function LifeOSApp({ user, onLogout, onDeleteAccount }) {
   const [tab, setTab] = useState("dashboard");
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [habits, setHabits, hLoaded] = usePersisted("lifeos:habits", EMPTY_HABITS);
   const [goals, setGoals, gLoaded] = usePersisted("lifeos:goals", EMPTY_GOALS);
   const [tx, setTx, tLoaded] = usePersisted("lifeos:transactions", EMPTY_TX);
@@ -6363,18 +3968,69 @@ function LifeOSApp() {
   const [calorieLog, setCalorieLog, clLoaded] = usePersisted("lifeos:calorieLog", EMPTY_CALORIELOG);
   const [waterLog, setWaterLog, wtLoaded] = usePersisted("lifeos:waterLog", EMPTY_WATERLOG);
   const [favoriteMeals, setFavoriteMeals, fmLoaded] = usePersisted("lifeos:favoriteMeals", []);
-  const [calendarEvents, setCalendarEvents, ceLoaded] = usePersisted("lifeos:calendarEvents", []);
   const [learningItems, setLearningItems, liLoaded] = usePersisted("lifeos:learningItems", []);
   const [people, setPeople, ppLoaded] = usePersisted("lifeos:people", []);
   const [trips, setTrips, trLoaded] = usePersisted("lifeos:trips", []);
-  const [settingsPassword, setSettingsPassword, spLoaded] = usePersisted("lifeos:settingsPassword", "1234");
+  const [journeyData, setJourneyData, jdLoaded] = usePersisted("lifeos:journeyData", { vehicles: [], clubs: [] });
+  const [budgets, setBudgets, bLoaded] = usePersisted("lifeos:budgets", EMPTY_BUDGETS);
+  const [savingsGoals, setSavingsGoals, sgLoaded] = usePersisted("lifeos:savingsGoals", EMPTY_SAVINGS_GOALS);
+  const [memories, setMemories, mLoaded] = usePersisted("lifeos:memories", EMPTY_MEMORIES);
+  const [waterIntake, setWaterIntake, wiLoaded] = usePersisted("lifeos:waterIntake", []);
+  const [macroLog, setMacroLog, mlLoaded] = usePersisted("lifeos:macroLog", []);
   const [dashboardOrder, setDashboardOrder, doLoaded] = usePersisted("lifeos:dashboardOrder", DEFAULT_DASHBOARD_ORDER);
+  const [hiddenWidgets, setHiddenWidgets, hwLoaded] = usePersisted("lifeos:dashboardHiddenWidgets", []);
+  const [defaultDashboardLayout, setDefaultDashboardLayout, dLayoutLoaded] = usePersisted("lifeos:defaultDashboardLayout", DEFAULT_DASHBOARD_LAYOUT);
   const [assistantMessages, setAssistantMessages, amLoaded] = usePersisted("lifeos:assistantMessages", []);
   const [lastBriefingDate, setLastBriefingDate, lbLoaded] = usePersisted("lifeos:lastBriefingDate", "");
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [assistantLoading, setAssistantLoading] = useState(false);
+  const [toasts, setToasts] = useState([]);
+  const [quickAddType, setQuickAddType] = useState(null);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const dataMigrationApplied = useRef(false);
+  const remoteDataInitialized = useRef(false);
+  const remoteDataReady = useRef(false);
+  const cloudSnapshot = useRef(null);
 
-  const ready = hLoaded && gLoaded && tLoaded && wLoaded && wgLoaded && tkLoaded && jLoaded && iLoaded && scLoaded && vLoaded && pLoaded && slLoaded && clLoaded && wtLoaded && fmLoaded && spLoaded && ceLoaded && liLoaded && ppLoaded && trLoaded && doLoaded && amLoaded && lbLoaded;
+  useEffect(() => {
+    let listener;
+    CapacitorApp.addListener("backButton", ({ canGoBack }) => {
+      if (mobileMoreOpen) setMobileMoreOpen(false);
+      else if (tab !== "dashboard") setTab("dashboard");
+      else if (canGoBack) window.history.back();
+      else CapacitorApp.exitApp();
+    }).then(handle => { listener = handle; });
+    return () => { listener?.remove(); };
+  }, [mobileMoreOpen, tab]);
+  const remoteUpdatedAt = useRef(null);
+
+  const showToast = (message, type = "info", action) => {
+    const id = uid();
+    setToasts(prev => [...prev, { id, message, type, action: action ? { ...action, onClick: () => { action.onClick(); removeToast(id); } } : undefined }]);
+  };
+
+  const removeToast = (id) => {
+    setToasts(prev => prev.filter(t => t.id !== id));
+  };
+
+  const ready = hLoaded && gLoaded && tLoaded && wLoaded && wgLoaded && tkLoaded && jLoaded && iLoaded && scLoaded && vLoaded && pLoaded && slLoaded && clLoaded && wtLoaded && fmLoaded && liLoaded && ppLoaded && trLoaded && jdLoaded && bLoaded && sgLoaded && mLoaded && wiLoaded && mlLoaded && doLoaded && hwLoaded && dLayoutLoaded && amLoaded && lbLoaded;
+
+  useEffect(() => {
+    if (!ready) return;
+    try { setOnboardingOpen(!JSON.parse(localStorage.getItem(onboardingStorageKey(user.id)) || "null")?.completed); }
+    catch { setOnboardingOpen(true); }
+  }, [ready, user.id]);
+
+  useEffect(() => {
+    if (!ready || dataMigrationApplied.current) return;
+    dataMigrationApplied.current = true;
+    setHabits(current => current.map(normalizeHabit));
+    setTasks(current => current.map(normalizeTask));
+    setTx(current => current.map(normalizeTransaction));
+    setLearningItems(current => current.map(normalizeLearningItem));
+    setCalorieLog(current => current.map(normalizeNutritionEntry));
+    setMacroLog(current => current.map(normalizeNutritionEntry));
+  }, [ready, setHabits, setTasks, setTx, setLearningItems, setCalorieLog, setMacroLog]);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -6393,15 +4049,71 @@ function LifeOSApp() {
     { label: "Mark a habit complete", group: "Habits", icon: Flame, color: T.brass, run: () => setTab("habits") },
     { label: "Add a task", group: "Tasks", icon: ListTodo, color: T.sky, run: () => setTab("tasks") },
     { label: "Log a transaction", group: "Finance", icon: Wallet, color: T.teal, run: () => setTab("finance") },
-    { label: "Log a workout", group: "Fitness", icon: Dumbbell, color: T.coral, run: () => setTab("fitness") },
     { label: "Log a meal", group: "Nutrition", icon: Utensils, color: T.gold, run: () => setTab("nutrition") },
     { label: "Write in journal", group: "Journal", icon: BookOpen, color: T.gold, run: () => setTab("journal") },
     { label: "Add a goal", group: "Goals", icon: Target, color: T.violet, run: () => setTab("goals") },
   ];
 
-  const allData = { habits, goals, transactions: tx, workouts, weight, tasks, journal, integrations, schedule, vitals, profile, calorieLog, waterLog, favoriteMeals, calendarEvents, learningItems, people, trips, dashboardOrder, exportedAt: new Date().toISOString() };
+  const allData = { habits, goals, transactions: tx, workouts, weight, tasks, journal, integrations, schedule, vitals, profile, scoreLog, calorieLog, waterLog, favoriteMeals, learningItems, people, trips, journeyData, budgets, savingsGoals, memories, waterIntake, macroLog, dashboardOrder, hiddenWidgets, defaultDashboardLayout, exportedAt: new Date().toISOString() };
+  const quickAddActions = { habits, setHabits, goals, setGoals, tasks, setTasks, tx, setTx, calorieLog, setCalorieLog, learningItems, setLearningItems, journal, setJournal, memories, setMemories, people, setPeople, persistRecord: (module, record) => dataApi.create(module, record) };
+  const removeCloudRecord = (module, item) => item?.id ? dataApi.remove(module, item.id).catch(error => console.error(`Failed to delete ${module} record:`, error.message)) : Promise.resolve();
+
+  const restoreSnapshot = (snapshot) => {
+    const setters = { habits: setHabits, goals: setGoals, tx: setTx, transactions: setTx, workouts: setWorkouts, weight: setWeight, tasks: setTasks, journal: setJournal, integrations: setIntegrations, schedule: setSchedule, vitals: setVitals, profile: setProfile, scoreLog: setScoreLog, calorieLog: setCalorieLog, waterLog: setWaterLog, favoriteMeals: setFavoriteMeals, learningItems: setLearningItems, people: setPeople, trips: setTrips, journeyData: setJourneyData, budgets: setBudgets, savingsGoals: setSavingsGoals, memories: setMemories, waterIntake: setWaterIntake, macroLog: setMacroLog, dashboardOrder: setDashboardOrder, hiddenWidgets: setHiddenWidgets, defaultDashboardLayout: setDefaultDashboardLayout };
+    Object.entries(snapshot).forEach(([key, value]) => setters[key]?.(value));
+  };
+
+  useEffect(() => {
+    if (!ready || remoteDataInitialized.current) return;
+    remoteDataInitialized.current = true;
+    dataApi.load().then(({ data, updatedAt }) => {
+      remoteUpdatedAt.current = updatedAt;
+      if (data) restoreSnapshot(data);
+      else {
+        const hasLocalData = [tasks, habits, goals, tx, journal, memories, people, calorieLog, learningItems].some(items => items?.length);
+        const shouldImport = !hasLocalData || window.confirm("Import your existing local LifeOS data into this account? Choose Cancel to start fresh.");
+        if (shouldImport) dataApi.save(allData, remoteUpdatedAt.current).then(result => { remoteUpdatedAt.current = result.updatedAt; }).catch(error => console.error("Initial LifeOS sync failed:", error.message));
+        else {
+          // Save an empty state first, so the reload does not ask again.
+          dataApi.save({}).then(() => {
+            Object.keys(localStorage).filter(key => key.startsWith("lifeos:") && key !== "lifeos:sessionToken" && !key.startsWith("lifeos:onboarding:")).forEach(key => localStorage.removeItem(key));
+            window.location.reload();
+          }).catch(error => console.error("Starting fresh failed:", error.message));
+          return;
+        }
+      }
+      remoteDataReady.current = true;
+    }).catch(error => console.error("LifeOS data load failed:", error.message));
+  }, [ready, user.id]);
+
+  useEffect(() => {
+    if (!ready || !remoteDataReady.current) return undefined;
+    const timer = setTimeout(() => dataApi.save(allData, remoteUpdatedAt.current).then(result => { remoteUpdatedAt.current = result.updatedAt; }).catch(error => console.error("LifeOS sync failed:", error.message)), 700);
+    return () => clearTimeout(timer);
+  }, [ready, user.id, allData]);
+
+  useEffect(() => {
+    if (!ready || !remoteDataReady.current) return;
+    const collections = { tasks, habits, goals, transactions: tx, macroLog, learningItems, journal, memories, people };
+    if (!cloudSnapshot.current) { cloudSnapshot.current = collections; return; }
+    Object.entries(collections).forEach(([module, records]) => {
+      const previous = cloudSnapshot.current[module] || [];
+      const previousById = new Map(previous.filter(record => record?.id).map(record => [String(record.id), record]));
+      const currentById = new Map((records || []).filter(record => record?.id).map(record => [String(record.id), record]));
+      currentById.forEach((record, id) => {
+        const oldRecord = previousById.get(id);
+        if (!oldRecord) dataApi.create(module, record).catch(error => console.error(`Failed to create ${module} record:`, error.message));
+        else if (JSON.stringify(oldRecord) !== JSON.stringify(record)) dataApi.update(module, id, record).catch(error => console.error(`Failed to update ${module} record:`, error.message));
+      });
+      previousById.forEach((_record, id) => { if (!currentById.has(id)) dataApi.remove(module, id).catch(error => console.error(`Failed to remove ${module} record:`, error.message)); });
+    });
+    cloudSnapshot.current = collections;
+  }, [ready, user.id, tasks, habits, goals, tx, macroLog, learningItems, journal, memories, people]);
+
+  const offerUndo = (message, restore) => showToast(message, "info", { label: "Undo", onClick: restore });
 
   const resetAllAppData = () => {
+    const snapshot = { habits, goals, tx, workouts, weight, tasks, journal, integrations, schedule, vitals, profile, scoreLog, calorieLog, waterLog, favoriteMeals, learningItems, people, trips, journeyData, budgets, savingsGoals, memories, waterIntake, macroLog, dashboardOrder, hiddenWidgets, defaultDashboardLayout };
     setHabits(EMPTY_HABITS);
     setGoals(EMPTY_GOALS);
     setTx(EMPTY_TX);
@@ -6417,13 +4129,68 @@ function LifeOSApp() {
     setCalorieLog(EMPTY_CALORIELOG);
     setWaterLog(EMPTY_WATERLOG);
     setFavoriteMeals([]);
-    setCalendarEvents([]);
     setLearningItems([]);
     setPeople([]);
     setTrips([]);
+    setJourneyData({ vehicles: [], clubs: [] });
+    setBudgets(EMPTY_BUDGETS);
+    setSavingsGoals(EMPTY_SAVINGS_GOALS);
+    setMemories(EMPTY_MEMORIES);
+    setWaterIntake(EMPTY_WATER_INTAKE);
+    setMacroLog(EMPTY_MACRO_LOG);
     setDashboardOrder(DEFAULT_DASHBOARD_ORDER);
+    setHiddenWidgets([]);
+    setDefaultDashboardLayout(DEFAULT_DASHBOARD_LAYOUT);
     setTab("dashboard");
     setPaletteOpen(false);
+    offerUndo("All LifeOS data cleared.", () => restoreSnapshot(snapshot));
+  };
+
+  const clearModuleData = (moduleId) => {
+    const snapshots = {
+      dashboard: { dashboardOrder, hiddenWidgets, defaultDashboardLayout },
+      habits: { habits }, tasks: { tasks }, goals: { goals },
+      finance: { tx, budgets, savingsGoals },
+      nutrition: { calorieLog, waterLog, waterIntake, macroLog },
+      learning: { learningItems }, relationships: { people }, memories: { memories }, journal: { journal },
+    };
+    if (moduleId === "dashboard") {
+      setDashboardOrder(DEFAULT_DASHBOARD_ORDER);
+      setHiddenWidgets([]);
+      setDefaultDashboardLayout(DEFAULT_DASHBOARD_LAYOUT);
+    }
+    if (moduleId === "habits") setHabits(EMPTY_HABITS);
+    if (moduleId === "tasks") setTasks(EMPTY_TASKS);
+    if (moduleId === "goals") setGoals(EMPTY_GOALS);
+    if (moduleId === "finance") {
+      setTx(EMPTY_TX);
+      setBudgets(EMPTY_BUDGETS);
+      setSavingsGoals(EMPTY_SAVINGS_GOALS);
+    }
+    if (moduleId === "nutrition") {
+      setCalorieLog(EMPTY_CALORIELOG);
+      setWaterLog(EMPTY_WATERLOG);
+      setWaterIntake([]);
+      setMacroLog([]);
+    }
+    if (moduleId === "learning") setLearningItems([]);
+    if (moduleId === "relationships") setPeople([]);
+    if (moduleId === "memories") setMemories(EMPTY_MEMORIES);
+    if (moduleId === "journal") setJournal(EMPTY_JOURNAL);
+    offerUndo(`${moduleSettings[moduleId]?.name || "Module"} cleared.`, () => restoreSnapshot(snapshots[moduleId]));
+  };
+
+  const moduleSettings = {
+    dashboard: { name: "Dashboard", actions: [{ id: "reset-layout", label: "Reset layout", description: "Restore the default widget order and visibility.", confirmTitle: "Reset dashboard layout?", confirmMessage: "Your custom widget order and visibility will be replaced with the default dashboard layout.", run: () => clearModuleData("dashboard") }] },
+    habits: { name: "Habits", actions: [{ id: "clear-habits", label: "Clear habits", description: "Remove all habits and completion history.", run: () => clearModuleData("habits"), danger: true }] },
+    tasks: { name: "Tasks", actions: [{ id: "clear-tasks", label: "Clear tasks", description: "Remove all tasks and task history.", run: () => clearModuleData("tasks"), danger: true }] },
+    goals: { name: "Goals", actions: [{ id: "clear-goals", label: "Clear goals", description: "Remove all goals and progress history.", run: () => clearModuleData("goals"), danger: true }] },
+    finance: { name: "Finance", actions: [{ id: "clear-finance", label: "Clear finance data", description: "Remove transactions, budgets, and savings goals.", run: () => clearModuleData("finance"), danger: true }] },
+    nutrition: { name: "Nutrition", actions: [{ id: "clear-nutrition", label: "Clear nutrition logs", description: "Remove meals, water logs, and macro entries.", run: () => clearModuleData("nutrition"), danger: true }] },
+    learning: { name: "Learning", actions: [{ id: "clear-learning", label: "Clear learning data", description: "Remove saved resources and study history.", run: () => clearModuleData("learning"), danger: true }] },
+    relationships: { name: "Network", actions: [{ id: "clear-relationships", label: "Clear network", description: "Remove all people and relationship data.", run: () => clearModuleData("relationships"), danger: true }] },
+    memories: { name: "Memories", actions: [{ id: "clear-memories", label: "Clear memories", description: "Remove all saved memories and attachments.", run: () => clearModuleData("memories"), danger: true }] },
+    journal: { name: "Journal", actions: [{ id: "clear-journal", label: "Clear journal", description: "Remove all journal entries.", run: () => clearModuleData("journal"), danger: true }] },
   };
 
   // FIX: validate the shape of an imported backup before applying it, so a
@@ -6437,6 +4204,12 @@ function LifeOSApp() {
     if (Array.isArray(data.workouts)) setWorkouts(data.workouts);
     if (Array.isArray(data.weight)) setWeight(data.weight);
     if (Array.isArray(data.dashboardOrder)) setDashboardOrder(reconcileWidgetOrder(data.dashboardOrder));
+    if (data.defaultDashboardLayout && typeof data.defaultDashboardLayout === "object") {
+      setDefaultDashboardLayout({
+        order: Array.isArray(data.defaultDashboardLayout.order) ? reconcileWidgetOrder(data.defaultDashboardLayout.order) : DEFAULT_DASHBOARD_ORDER,
+        hidden: Array.isArray(data.defaultDashboardLayout.hidden) ? data.defaultDashboardLayout.hidden : [],
+      });
+    }
     if (Array.isArray(data.tasks)) setTasks(data.tasks);
     if (Array.isArray(data.journal)) setJournal(data.journal);
     if (data.integrations && typeof data.integrations === "object" && !Array.isArray(data.integrations)) setIntegrations(data.integrations);
@@ -6446,10 +4219,15 @@ function LifeOSApp() {
     if (Array.isArray(data.calorieLog)) setCalorieLog(data.calorieLog);
     if (data.waterLog && typeof data.waterLog === "object" && !Array.isArray(data.waterLog)) setWaterLog(data.waterLog);
     if (Array.isArray(data.favoriteMeals)) setFavoriteMeals(data.favoriteMeals);
-    if (Array.isArray(data.calendarEvents)) setCalendarEvents(data.calendarEvents);
     if (Array.isArray(data.learningItems)) setLearningItems(data.learningItems);
     if (Array.isArray(data.people)) setPeople(data.people);
     if (Array.isArray(data.trips)) setTrips(data.trips);
+    if (data.journeyData && typeof data.journeyData === "object" && !Array.isArray(data.journeyData)) setJourneyData(data.journeyData);
+    if (Array.isArray(data.budgets)) setBudgets(data.budgets);
+    if (Array.isArray(data.savingsGoals)) setSavingsGoals(data.savingsGoals);
+    if (Array.isArray(data.memories)) setMemories(data.memories);
+    if (Array.isArray(data.waterIntake)) setWaterIntake(data.waterIntake);
+    if (Array.isArray(data.macroLog)) setMacroLog(data.macroLog);
   };
 
   const assistantActions = { tasks, setTasks, habits, setHabits, tx, setTx, calorieLog, setCalorieLog, journal, setJournal, goals, setGoals };
@@ -6498,6 +4276,81 @@ function LifeOSApp() {
     })();
   }, [assistantOpen]);
 
+  // Apply theme to DOM
+  useEffect(() => {
+    const theme = vitals.theme || "dark";
+    const root = document.documentElement;
+    const body = document.body;
+    
+    if (theme === "light") {
+      root.classList.add("light-theme");
+      body.style.backgroundColor = "#ffffff";
+      body.style.color = "#1a1a1a";
+    } else {
+      root.classList.remove("light-theme");
+      body.style.backgroundColor = T.bg;
+      body.style.color = T.text;
+    }
+    
+    root.style.colorScheme = theme === "auto" ? "light dark" : theme;
+  }, [vitals.theme]);
+
+  useEffect(() => {
+    if (!vitals.theme) return;
+    const label = vitals.theme === "light" ? "Light" : vitals.theme === "auto" ? "Auto" : "Dark";
+    showToast(`Theme changed to ${label}`, "success");
+  }, [vitals.theme]);
+
+  // Request notification permission and check reminders
+  useEffect(() => {
+    if (typeof Notification !== "undefined" && Notification.permission === "default") {
+      Notification.requestPermission();
+    }
+  }, []);
+
+  // Check for reminders every minute
+  useEffect(() => {
+    const checkReminders = () => {
+      const now = new Date();
+      const timeStr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+      
+      // Check habits
+      habits.forEach(h => {
+        if (h.reminderTime && h.reminderTime === timeStr && !h.completions[today] && Notification?.permission === "granted") {
+          new Notification(`Time for ${h.name}! 🔥`, { tag: h.id, requireInteraction: false });
+        }
+      });
+      
+      // Check tasks
+      tasks.forEach(t => {
+        if (t.reminderTime && t.reminderTime === timeStr && !t.done && Notification?.permission === "granted") {
+          new Notification(`Task: ${t.text} ⏰`, { tag: t.id, requireInteraction: false });
+        }
+      });
+    };
+    const interval = setInterval(checkReminders, 60000);
+    return () => clearInterval(interval);
+  }, [habits, tasks]);
+
+  // Auto-populate recurring transactions
+  useEffect(() => {
+    const processRecurring = () => {
+      if (!Array.isArray(tx)) return;
+      const haRecurring = tx.filter(t => t.recurring);
+      haRecurring.forEach(t => {
+        if (!t.lastProcessedDate || t.lastProcessedDate !== todayStr()) {
+          const shouldAdd = t.recurringType === "monthly" ? new Date().getDate() === parseInt(t.recurringDay || "1") : true;
+          if (shouldAdd && !tx.some(tr => tr.id === t.id && tr.date === todayStr())) {
+            setTx(prev => [{ ...t, id: uid(), date: todayStr(), lastProcessedDate: todayStr(), recurring: false }, ...prev]);
+          }
+        }
+      });
+    };
+    processRecurring();
+  }, [tx]);
+
+  const today = todayStr();
+
   return (
     <div style={{ background: T.bg, minHeight: "100vh", fontFamily: "Inter, sans-serif" }}>
       <style>{FONT_IMPORT}{`
@@ -6510,8 +4363,207 @@ function LifeOSApp() {
           outline: 2px solid ${T.sky}; outline-offset: 2px;
         }
         @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+        
+        /* ===== LIGHT THEME (Professional & Minimalist) ===== */
+        /* Clean, sophisticated, and focused on readability */
+        
+        html.light-theme {
+          background-color: #ffffff !important;
+        }
+        
+        html.light-theme body {
+          background-color: #ffffff !important;
+          color: #2d3748 !important;
+        }
+        
+        /* Text hierarchy - professional and readable */
+        html.light-theme,
+        html.light-theme * {
+          color: #2d3748 !important;
+        }
+        
+        html.light-theme h1,
+        html.light-theme h2,
+        html.light-theme h3,
+        html.light-theme h4,
+        html.light-theme h5,
+        html.light-theme h6 {
+          color: #1a202c !important;
+          font-weight: 600 !important;
+        }
+        
+        html.light-theme button {
+          color: #2d3748 !important;
+        }
+        
+        /* Main background - pure white */
+        html.light-theme [style*="background: #0E1217"],
+        html.light-theme [style*="background: rgb(14, 18, 23)"] {
+          background-color: #ffffff !important;
+        }
+        
+        /* Secondary surfaces - minimal gray, maximizes whitespace */
+        html.light-theme [style*="background: #1E2530"],
+        html.light-theme [style*="background: rgb(30, 37, 48)"] {
+          background-color: #f7fafc !important;
+        }
+        
+        /* Tertiary surfaces */
+        html.light-theme [style*="background: #171D25"],
+        html.light-theme [style*="background: rgb(23, 29, 37)"] {
+          background-color: #edf2f7 !important;
+        }
+        
+        /* Borders - very subtle, minimal visual noise */
+        html.light-theme [style*="border: 1px solid #2A323F"],
+        html.light-theme [style*="borderRight: 1px solid #2A323F"],
+        html.light-theme [style*="borderBottom: 1px solid #2A323F"],
+        html.light-theme [style*="borderTop: 1px solid #2A323F"],
+        html.light-theme [style*="borderLeft: 1px solid #2A323F"],
+        html.light-theme [style*="border-color: #2A323F"],
+        html.light-theme [style*="border-color: rgb(42, 50, 63)"] {
+          border-color: #e2e8f0 !important;
+        }
+        
+        /* Muted/secondary text - professional gray */
+        html.light-theme [style*="color: #8A94A6"],
+        html.light-theme [style*="color: rgb(138, 148, 166)"] {
+          color: #718096 !important;
+        }
+        
+        /* Form elements - clean and minimal */
+        html.light-theme input,
+        html.light-theme select,
+        html.light-theme textarea {
+          background-color: #ffffff !important;
+          color: #1a202c !important;
+          border-color: #cbd5e0 !important;
+        }
+        
+        html.light-theme input:focus,
+        html.light-theme select:focus,
+        html.light-theme textarea:focus {
+          background-color: #ffffff !important;
+          border-color: #4299e1 !important;
+          box-shadow: 0 0 0 1px #4299e1 !important;
+        }
+        
+        html.light-theme input::placeholder,
+        html.light-theme textarea::placeholder {
+          color: #a0aec0 !important;
+        }
+        
+        /* Muted accent colors for professional look */
+        html.light-theme [style*="color: #E8A33D"] {
+          color: #d69e2e !important;
+        }
+        html.light-theme [style*="color: #4FD1C5"] {
+          color: #48bb78 !important;
+        }
+        html.light-theme [style*="color: #FF7A6B"] {
+          color: #f56565 !important;
+        }
+        html.light-theme [style*="color: #9B8CFF"] {
+          color: #805ad5 !important;
+        }
+        html.light-theme [style*="color: #5B8DEF"] {
+          color: #4299e1 !important;
+        }
+        html.light-theme [style*="color: #F2B84B"] {
+          color: #ed8936 !important;
+        }
+        
+        /* Links - subtle and professional */
+        html.light-theme a {
+          color: #2d3748 !important;
+        }
+        
+        /* Minimal shadows for depth */
+        html.light-theme [style*="boxShadow"] {
+          box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05) !important;
+        }
+
+        /* ===== ANIMATIONS ===== */
+        @keyframes slideIn {
+          from {
+            transform: translateX(400px);
+            opacity: 0;
+          }
+          to {
+            transform: translateX(0);
+            opacity: 1;
+          }
+        }
+
+        @keyframes fadeIn {
+          from {
+            opacity: 0;
+            transform: translateY(-8px);
+          }
+          to {
+            opacity: 1;
+            transform: translateY(0);
+          }
+        }
+
+        @keyframes slideDown {
+          from {
+            opacity: 0;
+            transform: translateY(-12px);
+          }
+          to {
+            opacity: 1;
+            transform: translateY(0);
+          }
+        }
+
+        /* Tab transitions */
+        [data-tab-content] {
+          animation: slideDown 0.3s ease-out;
+        }
+
+        /* Button hover transitions */
+        button, [role="button"] {
+          transition: all 0.2s ease-out;
+        }
+
+        button:hover:not(:disabled),
+        [role="button"]:hover {
+          transform: translateY(-1px);
+        }
+
+        /* Modal animations */
+        [role="dialog"] {
+          animation: fadeIn 0.25s ease-out;
+        }
+
+        /* List item animations */
+        li {
+          animation: slideDown 0.2s ease-out;
+        }
+
+        /* Dark mode accent refinements */
+        /* Enhance brass for better visibility in dark mode */
+        :root:not(.light-theme) [style*="color: #E8A33D"],
+        :root:not(.light-theme) [style*="#E8A33D"] {
+          filter: brightness(1.15) saturate(1.1);
+        }
+
+        /* Enhance teal for better visibility in dark mode */
+        :root:not(.light-theme) [style*="color: #4FD1C5"],
+        :root:not(.light-theme) [style*="#4FD1C5"] {
+          filter: brightness(1.1) saturate(1.05);
+        }
+
+        /* Enhance sky for better contrast */
+        :root:not(.light-theme) [style*="color: #5B8DEF"],
+        :root:not(.light-theme) [style*="#5B8DEF"] {
+          filter: brightness(1.12);
+        }
+
       `}</style>
 
+      <ToastContainer toasts={toasts} removeToast={removeToast} />
       <div className="flex min-h-screen">
         {/* Sidebar */}
         <div className="hidden md:flex flex-col w-60 shrink-0 p-4 md:sticky md:top-0 md:h-screen md:overflow-y-auto" style={{ borderRight: `1px solid ${T.line}` }}>
@@ -6533,6 +4585,13 @@ function LifeOSApp() {
             <Search size={15} />
             <span className="flex-1 text-left">Search</span>
             <span className="text-xs px-1.5 py-0.5 rounded" style={{ border: `1px solid ${T.line}` }}>⌘K</span>
+          </button>
+          <button
+            onClick={() => setQuickAddType("task")}
+            className="w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl text-sm font-semibold mb-4"
+            style={{ background: `${T.brass}20`, color: T.brass, border: `1px solid ${T.brass}55` }}
+          >
+            <Plus size={16} /> Quick Add
           </button>
 
           <nav className="flex-1 space-y-0.5">
@@ -6572,11 +4631,24 @@ function LifeOSApp() {
           <div className="px-3 py-2 text-xs" style={{ color: T.muted }}>
             Data is saved automatically.
           </div>
+          <div className="mt-2 pt-3 px-2" style={{ borderTop: `1px solid ${T.line}` }}>
+            <div className="flex items-center gap-2 mb-2">
+              <div className="w-8 h-8 rounded-full flex items-center justify-center font-semibold" style={{ background: `${T.teal}24`, color: T.teal }}>{user.name?.[0]?.toUpperCase() || "U"}</div>
+              <div className="min-w-0"><div className="text-sm font-semibold truncate" style={{ color: T.text }}>{user.name}</div><div className="text-xs truncate" style={{ color: T.muted }}>{user.email}</div></div>
+            </div>
+            <button onClick={() => setTab("settings")} className="w-full text-left text-xs py-1.5" style={{ color: T.muted }}>Account settings</button>
+            <button onClick={onLogout} className="w-full text-left text-xs py-1.5" style={{ color: T.coral }}>Log out</button>
+          </div>
         </div>
 
         {/* Mobile bottom nav */}
-        <div className="md:hidden fixed bottom-0 left-0 right-0 z-40 flex overflow-x-auto py-2 px-1" style={{ background: T.surface, borderTop: `1px solid ${T.line}` }}>
-          {[...NAV, SETTINGS_NAV].map(n => {
+        {mobileMoreOpen && <div className="md:hidden fixed bottom-[4.25rem] left-3 right-3 z-40 grid grid-cols-2 gap-2 p-3 rounded-2xl" style={{ background: T.surface2, border: `1px solid ${T.line}`, boxShadow: "0 12px 40px rgba(0,0,0,.35)" }}>{NAV.filter(n => !["dashboard", "tasks", "habits", "finance"].includes(n.id)).concat(SETTINGS_NAV).map(n => { const Icon = n.icon; return <button key={n.id} onClick={() => { setTab(n.id); setMobileMoreOpen(false); }} className="flex items-center gap-2 p-3 rounded-xl text-sm text-left" style={{ background: tab === n.id ? `${n.color}22` : T.surface, color: tab === n.id ? n.color : T.text }}><Icon size={16} />{n.label}</button>; })}</div>}
+        <div className="mobile-nav md:hidden fixed bottom-0 left-0 right-0 z-40 flex justify-around py-2 px-1" style={{ background: T.surface, borderTop: `1px solid ${T.line}` }}>
+          <button onClick={() => setQuickAddType("task")} className="flex flex-col items-center gap-0.5 px-3 py-1 shrink-0" style={{ color: T.brass }}>
+            <Plus size={18} />
+            <span style={{ fontSize: 10 }}>Quick Add</span>
+          </button>
+          {[NAV.find(n => n.id === "dashboard"), NAV.find(n => n.id === "tasks"), NAV.find(n => n.id === "habits"), NAV.find(n => n.id === "finance")].map(n => {
             const Icon = n.icon;
             const active = tab === n.id;
             return (
@@ -6586,10 +4658,11 @@ function LifeOSApp() {
               </button>
             );
           })}
+          <button onClick={() => setMobileMoreOpen(open => !open)} className="flex flex-col items-center gap-0.5 px-3 py-1 shrink-0"><MoreHorizontal size={18} color={mobileMoreOpen ? T.brass : T.muted} /><span style={{ fontSize: 10, color: mobileMoreOpen ? T.text : T.muted }}>More</span></button>
         </div>
 
         {/* Main content */}
-        <div className="flex-1 p-5 md:p-8 pb-24 md:pb-8 max-w-6xl mx-auto w-full">
+        <div className="mobile-main flex-1 p-3 md:p-8 pb-24 md:pb-8 max-w-6xl mx-auto w-full">
           <button
             onClick={() => setPaletteOpen(true)}
             className="md:hidden w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm mb-4"
@@ -6601,6 +4674,12 @@ function LifeOSApp() {
             <div style={{ color: T.muted }}>Loading LifeOS…</div>
           ) : (
             <>
+              {tab !== "settings" && moduleSettings[tab] && (
+                <ModuleSettingsMenu
+                  moduleName={moduleSettings[tab].name}
+                  actions={moduleSettings[tab].actions}
+                />
+              )}
               {tab !== "dashboard" && (
                 <button
                   onClick={() => setTab("dashboard")}
@@ -6616,6 +4695,7 @@ function LifeOSApp() {
                 <Dashboard
                   habits={habits} setHabits={setHabits}
                   goals={goals}
+                  setGoals={setGoals}
                   tx={tx}
                   workouts={workouts}
                   tasks={tasks} setTasks={setTasks}
@@ -6625,36 +4705,35 @@ function LifeOSApp() {
                   profile={profile} setProfile={setProfile}
                   scoreLog={scoreLog} setScoreLog={setScoreLog}
                   calorieLog={calorieLog} setCalorieLog={setCalorieLog}
+                  macroLog={macroLog}
+                  waterIntake={waterIntake}
+                  learningItems={learningItems}
+                  people={people}
+                  onQuickAdd={setQuickAddType}
                   waterLog={waterLog} setWaterLog={setWaterLog}
                   dashboardOrder={dashboardOrder} setDashboardOrder={setDashboardOrder}
+                  hiddenWidgets={hiddenWidgets} setHiddenWidgets={setHiddenWidgets}
+                  defaultDashboardLayout={defaultDashboardLayout} setDefaultDashboardLayout={setDefaultDashboardLayout}
                   setTab={setTab}
                 />
               )}
-              {tab === "habits" && <HabitsModule habits={habits} setHabits={setHabits} />}
-              {tab === "tasks" && <TasksModule tasks={tasks} setTasks={setTasks} />}
-              {tab === "goals" && <GoalsModule goals={goals} setGoals={setGoals} />}
-              {tab === "finance" && <FinanceModule tx={tx} setTx={setTx} />}
-              {tab === "fitness" && <FitnessModule workouts={workouts} setWorkouts={setWorkouts} weight={weight} setWeight={setWeight} />}
-              {tab === "nutrition" && <NutritionModule calorieLog={calorieLog} setCalorieLog={setCalorieLog} waterLog={waterLog} setWaterLog={setWaterLog} vitals={vitals} workouts={workouts} favoriteMeals={favoriteMeals} setFavoriteMeals={setFavoriteMeals} />}
-              {tab === "calendar" && (
-                <CalendarModule
-                  tasks={tasks} setTasks={setTasks}
-                  habits={habits}
-                  workouts={workouts}
-                  calorieLog={calorieLog}
-                  tx={tx}
-                  calendarEvents={calendarEvents} setCalendarEvents={setCalendarEvents}
-                />
-              )}
-              {tab === "learning" && <LearningModule items={learningItems} setItems={setLearningItems} />}
-              {tab === "relationships" && <RelationshipsModule people={people} setPeople={setPeople} />}
-              {tab === "travel" && <TravelModule trips={trips} setTrips={setTrips} />}
-              {tab === "journal" && <JournalModule journal={journal} setJournal={setJournal} />}
-              {tab === "settings" && <SettingsModule allData={allData} applyImport={applyImport} integrations={integrations} setIntegrations={setIntegrations} workouts={workouts} setWorkouts={setWorkouts} resetAllAppData={resetAllAppData} settingsPassword={settingsPassword} setSettingsPassword={setSettingsPassword} />}
+              {tab === "earn" && <EarnModule onLogIncome={lead => { const amount = window.prompt(`Amount received from ${lead.business} (₹):`, "1000"); const value = Number(amount); if (amount !== null && Number.isFinite(value) && value > 0) { setTx(prev => [{ id: `earn-${Date.now()}`, date: todayStr(), type: "income", category: "Freelance", amount: value, note: `${lead.business} — content pack` }, ...prev]); setTab("finance"); } }} />}
+              {tab === "habits" && <HabitsModule habits={habits} setHabits={setHabits} goals={goals} onDelete={habit => { removeCloudRecord("habits", habit); offerUndo("Habit deleted.", () => setHabits(prev => [habit, ...prev])); }} />}
+              {tab === "tasks" && <TasksModule tasks={tasks} setTasks={setTasks} goals={goals} setGoals={setGoals} onDelete={task => { removeCloudRecord("tasks", task); offerUndo("Task deleted.", () => setTasks(prev => [task, ...prev])); }} />}
+              {tab === "goals" && <GoalsModule goals={goals} setGoals={setGoals} habits={habits} tasks={tasks} learningItems={learningItems} tx={tx} calorieLog={calorieLog} macroLog={macroLog} onDelete={goal => { removeCloudRecord("goals", goal); offerUndo("Goal deleted.", () => setGoals(prev => [goal, ...prev])); }} />}
+              {tab === "finance" && <FinanceModule tx={tx} setTx={setTx} budgets={budgets} setBudgets={setBudgets} savingsGoals={savingsGoals} setSavingsGoals={setSavingsGoals} goals={goals} onDelete={item => { removeCloudRecord("transactions", item); offerUndo("Transaction deleted.", () => setTx(prev => [item, ...prev])); }} />}
+              {tab === "nutrition" && <UnifiedNutritionModule waterIntake={waterIntake} setWaterIntake={setWaterIntake} macroLog={macroLog} setMacroLog={setMacroLog} vitals={vitals} setVitals={setVitals} workouts={workouts} availableGoals={goals} onDelete={item => item && (removeCloudRecord("macroLog", item), offerUndo("Meal deleted.", () => setMacroLog(prev => [item, ...prev])))} />}
+              {tab === "learning" && <LearningModule items={learningItems} setItems={setLearningItems} goals={goals} onDelete={item => { removeCloudRecord("learningItems", item); offerUndo("Learning resource deleted.", () => setLearningItems(prev => [item, ...prev])); }} />}
+              {tab === "relationships" && <RelationshipsModule people={people} setPeople={setPeople} onDelete={item => { removeCloudRecord("people", item); offerUndo("Person removed.", () => setPeople(prev => [item, ...prev])); }} />}
+              {tab === "memories" && <MemoriesModule memories={memories} setMemories={setMemories} onDelete={item => { removeCloudRecord("memories", item); offerUndo("Memory deleted.", () => setMemories(prev => [item, ...prev])); }} />}
+              {tab === "journal" && <JournalModule journal={journal} setJournal={setJournal} onDelete={item => { removeCloudRecord("journal", item); offerUndo("Journal entry deleted.", () => setJournal(prev => [item, ...prev])); }} />}
+              {tab === "settings" && <SettingsModule allData={allData} applyImport={applyImport} integrations={integrations} setIntegrations={setIntegrations} workouts={workouts} setWorkouts={setWorkouts} resetAllAppData={resetAllAppData} vitals={vitals} setVitals={setVitals} user={user} onDeleteAccount={onDeleteAccount} onLogout={onLogout} onReplayOnboarding={() => setOnboardingOpen(true)} />}
             </>
           )}
         </div>
       </div>
+      {quickAddType && <QuickAddModal initialType={quickAddType} actions={quickAddActions} onSuccess={showToast} onClose={() => setQuickAddType(null)} />}
+      {onboardingOpen && <LifeOSOnboarding user={user} profile={profile} setProfile={setProfile} onComplete={() => setOnboardingOpen(false)} onSkip={() => setOnboardingOpen(false)} />}
 
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} actions={paletteActions} />
     </div>
@@ -6662,9 +4741,38 @@ function LifeOSApp() {
 }
 
 export default function LifeOS() {
+  const [user, setUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+
+  useEffect(() => {
+    authApi.session().then(result => setUser(result.user)).catch(() => setUser(null)).finally(() => setAuthLoading(false));
+  }, []);
+
+  useEffect(() => { if (user) flushDataSyncQueue().catch(() => {}); }, [user]);
+
+  const logout = async () => {
+    await authApi.logout().catch(() => {});
+    clearDataSyncQueue();
+    Object.keys(localStorage).filter(key => key.startsWith("lifeos:") && !key.startsWith("lifeos:onboarding:")).forEach(key => localStorage.removeItem(key));
+    setUser(null);
+    window.history.replaceState({}, "", "/login");
+  };
+
+  const deleteAccount = async () => {
+    await authApi.deleteAccount();
+    clearDataSyncQueue();
+    Object.keys(localStorage).filter(key => key.startsWith("lifeos:") && !key.startsWith("lifeos:onboarding:")).forEach(key => localStorage.removeItem(key));
+    localStorage.removeItem(onboardingStorageKey(user.id));
+    setUser(null);
+    window.history.replaceState({}, "", "/login");
+  };
+
+  if (authLoading) return <div className="min-h-screen flex items-center justify-center" style={{ background: T.bg, color: T.muted }}>Restoring your LifeOS session…</div>;
+  if (!user) return <AuthScreen onAuthenticated={setUser} />;
   return (
     <ErrorBoundary>
-      <LifeOSApp />
+      <LifeOSApp user={user} onLogout={logout} onDeleteAccount={deleteAccount} />
     </ErrorBoundary>
   );
 }
+
