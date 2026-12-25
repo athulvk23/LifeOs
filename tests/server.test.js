@@ -85,6 +85,21 @@ describe("data sync", () => {
     expect((await call("/api/data", { cookie })).json.data).toEqual(data);
   });
 
+  it("refuses to overwrite newer data from another device", async () => {
+    const { cookie } = await signup("conflict@example.com");
+    const save = (data, baseUpdatedAt) => call("/api/data", { method: "PUT", cookie, body: { data, baseUpdatedAt } });
+    const first = await save({ tasks: [] }, null);
+    await call("/api/data/tasks", { method: "POST", cookie, body: { record: { id: "t1" } } });
+    const second = await save({ tasks: [{ id: "t1" }] }, first.json.updatedAt);
+    expect(second.status).toBe(200);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await save({ tasks: [{ id: "t1" }, { id: "t2" }] }, second.json.updatedAt);
+    const stale = await save({ tasks: [] }, second.json.updatedAt);
+    expect(stale.status).toBe(409);
+    expect(stale.json.data.tasks).toHaveLength(2);
+    expect((await call("/api/data", { cookie })).json.data.tasks).toHaveLength(2);
+  });
+
   it("applies single-record changes to the saved data", async () => {
     const { cookie } = await signup("record@example.com");
     await call("/api/data", { method: "PUT", cookie, body: { data: { tasks: [], transactions: [] } } });

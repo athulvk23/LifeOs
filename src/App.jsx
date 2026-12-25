@@ -25,6 +25,7 @@ import { MemoriesModule } from "./features/memories/MemoriesModule";
 import { SettingsModule } from "./features/settings/SettingsModule";
 import { AuthScreen } from "./auth/AuthScreen";
 import { authApi } from "./auth/authApi";
+import { mergeSnapshot } from "./auth/mergeSnapshot";
 import { dataApi, flushDataSyncQueue, clearDataSyncQueue } from "./auth/dataApi";
 import { apiUrl, sessionHeaders } from "./auth/apiBase";
 import { App as CapacitorApp } from "@capacitor/app";
@@ -4003,6 +4004,7 @@ function LifeOSApp({ user, onLogout, onDeleteAccount }) {
     return () => { listener?.remove(); };
   }, [mobileMoreOpen, tab]);
   const remoteUpdatedAt = useRef(null);
+  const lastSaved = useRef(null);  // what the server had after the last load or save
 
   const showToast = (message, type = "info", action) => {
     const id = uid();
@@ -4068,7 +4070,7 @@ function LifeOSApp({ user, onLogout, onDeleteAccount }) {
     remoteDataInitialized.current = true;
     dataApi.load().then(({ data, updatedAt }) => {
       remoteUpdatedAt.current = updatedAt;
-      if (data) restoreSnapshot(data);
+      if (data) { lastSaved.current = data; restoreSnapshot(data); }
       else {
         const hasLocalData = [tasks, habits, goals, tx, journal, memories, people, calorieLog, learningItems].some(items => items?.length);
         const shouldImport = !hasLocalData || window.confirm("Import your existing local LifeOS data into this account? Choose Cancel to start fresh.");
@@ -4088,7 +4090,15 @@ function LifeOSApp({ user, onLogout, onDeleteAccount }) {
 
   useEffect(() => {
     if (!ready || !remoteDataReady.current) return undefined;
-    const timer = setTimeout(() => dataApi.save(allData, remoteUpdatedAt.current).then(result => { remoteUpdatedAt.current = result.updatedAt; }).catch(error => console.error("LifeOS sync failed:", error.message)), 700);
+    // An open but idle tab must not save its old copy over newer data from another device.
+    if (JSON.stringify(allData) === JSON.stringify(lastSaved.current)) return undefined;
+    const timer = setTimeout(() => dataApi.save(allData, remoteUpdatedAt.current).then(result => { remoteUpdatedAt.current = result.updatedAt; lastSaved.current = allData; }).catch(error => {
+      if (error.status !== 409 || !error.data) { console.error("LifeOS sync failed:", error.message); return; }
+      const merged = mergeSnapshot(lastSaved.current, allData, error.data);
+      remoteUpdatedAt.current = error.updatedAt;
+      lastSaved.current = error.data;
+      restoreSnapshot(merged);
+    }), 700);
     return () => clearTimeout(timer);
   }, [ready, user.id, allData]);
 
@@ -4295,8 +4305,13 @@ function LifeOSApp({ user, onLogout, onDeleteAccount }) {
     root.style.colorScheme = theme === "auto" ? "light dark" : theme;
   }, [vitals.theme]);
 
+  const announcedTheme = useRef(null);
   useEffect(() => {
     if (!vitals.theme) return;
+    // Only announce a change, not the theme the app opens with
+    const opening = announcedTheme.current === null || announcedTheme.current === vitals.theme;
+    announcedTheme.current = vitals.theme;
+    if (opening) return;
     const label = vitals.theme === "light" ? "Light" : vitals.theme === "auto" ? "Auto" : "Dark";
     showToast(`Theme changed to ${label}`, "success");
   }, [vitals.theme]);

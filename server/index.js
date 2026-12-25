@@ -81,20 +81,21 @@ const loadData = userId => {
   records.forEach(item => { (data[item.module] ||= []).push(JSON.parse(item.record_json)); });
   return { data, updatedAt: null };
 };
-const saveData = (userId, data) => {
-  const updatedAt = new Date().toISOString();
+const saveData = (userId, data, updatedAt = new Date().toISOString()) => {
   db.prepare("INSERT OR REPLACE INTO snapshots VALUES (?,?,?)").run(userId, JSON.stringify(data), updatedAt);
   return updatedAt;
 };
 const changeModule = (userId, name, change) => {
-  const data = loadData(userId).data || {};
+  const loaded = loadData(userId);
+  const data = loaded.data || {};
   data[name] = change(Array.isArray(data[name]) ? data[name] : []);
-  saveData(userId, data);
+  // Keep the version: the same device saves its full state right after, and that is not a conflict.
+  saveData(userId, data, loaded.updatedAt || undefined);
 };
 const upsert = record => list => list.some(item => String(item?.id) === String(record.id)) ? list.map(item => String(item?.id) === String(record.id) ? record : item) : [...list, record];
 
 app.get("/api/data", (req, res) => { const user = requireUser(req, res); if (!user) return; res.json(loadData(user.id)); });
-app.put("/api/data", (req, res) => { const user = requireUser(req, res); if (!user) return; const data = req.body?.data; if (!data || typeof data !== "object" || Array.isArray(data)) return res.status(400).json({ error: "Invalid LifeOS data." }); res.json({ updatedAt: saveData(user.id, data) }); });
+app.put("/api/data", (req, res) => { const user = requireUser(req, res); if (!user) return; const data = req.body?.data; if (!data || typeof data !== "object" || Array.isArray(data)) return res.status(400).json({ error: "Invalid LifeOS data." }); const current = loadData(user.id); if (req.body.baseUpdatedAt !== undefined && current.updatedAt && current.updatedAt !== req.body.baseUpdatedAt) return res.status(409).json({ error: "Another device saved newer data.", ...current }); res.json({ updatedAt: saveData(user.id, data) }); });
 app.get("/api/data/:module", (req, res) => { const user = requireUser(req, res); if (!user) return; const records = loadData(user.id).data?.[req.params.module]; res.json({ records: Array.isArray(records) ? records : [] }); });
 app.post("/api/data/:module", (req, res) => { const user = requireUser(req, res); if (!user) return; const record = req.body?.record; if (!record?.id) return res.status(400).json({ error: "Record id is required." }); changeModule(user.id, req.params.module, upsert(record)); res.status(201).json({ record }); });
 app.patch("/api/data/:module/:id", (req, res) => { const user = requireUser(req, res); if (!user) return; const record = req.body?.record; if (!record?.id) return res.status(400).json({ error: "Record id is required." }); changeModule(user.id, req.params.module, upsert(record)); res.json({ record }); });

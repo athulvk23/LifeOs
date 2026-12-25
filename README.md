@@ -5,6 +5,46 @@ learning, relationships, memories, tasks and journaling. The web app is React,
 Vite and Tailwind; an Express and SQLite backend handles accounts and sync, and
 Capacitor packages it for Android.
 
+## What it is for
+
+Most people track habits, money, tasks and health in separate apps. LifeOS keeps
+them in one place, turns them into a daily score, and syncs them between a
+browser and an Android phone.
+
+## Features
+
+- **Dashboard**: daily score, budget left, hydration, priorities and insights, with widgets you can arrange
+- **Habits**: weekly grid, streaks and an impact score
+- **Tasks**: an urgent/important matrix with a focus timer
+- **Goals, Finance, Nutrition, Learning, Network, Memories, Journal and Earn** modules
+- **Accounts and sync**: sign in on another device and your data is there; changes made on two devices are merged
+- **AI assistant** (optional) that can answer from your own data
+- **Backup**: export and restore everything as JSON
+
+## Screenshots
+
+**Dashboard**
+
+![Dashboard](docs/screenshots/lifeos-2-dashboard.png)
+
+**Habits**
+
+![Habits](docs/screenshots/lifeos-3-habits.png)
+
+**Task matrix**
+
+![Task matrix](docs/screenshots/lifeos-4-tasks.png)
+
+**Finance**
+
+![Finance](docs/screenshots/lifeos-5-finance.png)
+
+**Phone layout**
+
+![Phone layout](docs/screenshots/lifeos-6-phone-size.png)
+
+All names and figures in the screenshots are made up.
+
 ## Run it
 
 ```bash
@@ -14,6 +54,14 @@ npm run dev:full        # web app and API together
 ```
 
 Open the URL Vite prints (usually `http://localhost:5173`) and create an account.
+
+## How to use it
+
+1. Choose **Create one** on the sign-in screen and make an account.
+2. Use **Quick Add**, or the buttons on the dashboard, to log a meal, habit, expense or task.
+3. Open a module from the sidebar to see its history and charts.
+4. Set your daily budget, calorie and water goals in **Settings**.
+5. Sign in with the same account elsewhere to carry on there.
 
 ## Tests
 
@@ -42,10 +90,17 @@ tests/               # app and server tests
 android/             # Capacitor Android project
 ```
 
+## AI used
+
+**Inside the app:** Google Gemini powers the optional assistant (`GEMINI_API_KEY`). Everything else works without it.
+
+**To build it:** [Claude Code](https://claude.com/claude-code) with Claude Opus 5.6 was used to review and fix the code, rework account security and syncing, write the server tests and prepare this documentation.
+
 ## Notes
 
 - Data is saved in `localStorage` and synced to your account, so signing in on
-  another device restores it. If two devices edit at once, the last save wins.
+  another device restores it. If two devices change things at once, their changes
+  are merged; when both change the same item, the later save wins.
 - Use the in-app **Settings → Export backup** button to download a JSON
   snapshot, and **Restore from backup** to reload it later or on another
   browser.

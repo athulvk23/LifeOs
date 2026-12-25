@@ -16,7 +16,7 @@ const request = async (path, options = {}) => {
     throw error;
   }
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) { const error = new Error(data.error || "Could not sync LifeOS data."); error.status = response.status; error.updatedAt = data.updatedAt; throw error; }
+  if (!response.ok) { const error = new Error(data.error || "Could not sync LifeOS data."); error.status = response.status; error.updatedAt = data.updatedAt; error.data = data.data; throw error; }
   return data;
 };
 
